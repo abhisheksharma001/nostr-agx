@@ -105,7 +105,8 @@ export function forgetTailscaleSecret(profile: string): boolean {
 		return false;
 	}
 	return withFileLock(path, SECRETS_LOCK, () => {
-		// As before a save: a forget that was stopped long enough to lose its lock must not remove what another command saved.
+		// As before a save. A forget that was stopped long enough to lose its lock removes nothing: the command that
+		// took the lock may have saved a newer key, or may still be writing the old one back.
 		assertFileLockHeld(path, SECRETS_LOCK);
 		return removePrivateFile(path);
 	});

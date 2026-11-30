@@ -273,12 +273,12 @@ export function withConfigLock<T>(fn: () => NotAPromise<T>, options: { waitMs?: 
 }
 
 /**
- * Called right before `file` is renamed into place. A command that is stopped for longer than
+ * Called right before `file` is renamed into place or removed. A command that is stopped for longer than
  * the stale age (a debugger, a laptop asleep) has its lock taken by the next one, and would then
- * publish its out-of-date copy over what that command saved. So the holder checks, one step before
- * the rename, that the lock file still carries its own token; if it does not, this raises and nothing
- * is written. That narrows the window to the time between this check and the rename. It does not
- * close it: that would need the file system to refuse a write from a holder that was displaced.
+ * publish its out-of-date copy over what that command saved, or remove it. So the holder checks, one step
+ * before the rename or the removal, that the lock file still carries its own token; if it does not, this
+ * raises and nothing is written or removed. That narrows the window to the time between this check and
+ * that step. It does not close it: that would need the file system to refuse a displaced holder.
  * A save made outside the lock holds nothing to lose, so it is never refused.
  */
 export function assertFileLockHeld(file: string, label: string): void {
