@@ -242,8 +242,9 @@ function runSynchronously<T>(fn: () => NotAPromise<T>, label: string): T {
  * holds it can call again without waiting for itself. `label` names the lock in what a person reads:
  * "Tailscale secrets" gives "Could not take the Tailscale secrets lock".
  *
- * Nothing holds the locks of two files at once today. If something ever does, every place must take
- * them in the same order, or two commands can each wait for the other until the wait runs out.
+ * One place holds the locks of two files at once: saving config.json takes the credentials lock, to move
+ * a key stored the old way, while the config lock is held. Every place that holds both must take them in
+ * that order, or two commands can each wait for the other until the wait runs out.
  */
 export function withFileLock<T>(
 	file: string,
