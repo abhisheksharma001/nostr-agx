@@ -27,13 +27,20 @@ import { forgetTailscaleSecret, loadTailscaleSecret, saveTailscaleSecret } from 
 // that overlap each read the same old file, and the later write drops the earlier one's key, with both
 // exiting 0. These tests cover the lock that stops that.
 //
-// Only `fsyncSync` and `unlinkSync` are wrapped (each does the real thing unless a test says otherwise).
+// Only `fsyncSync`, `unlinkSync` and `rmSync` are wrapped (each does the real thing unless a test says otherwise).
 // A file is written to a temp file, flushed, and then renamed into place, so the flush is the point where
 // a test can let "another command" have its turn, between a save's read and its write. A forget removes the
-// file with `unlinkSync`, so that call is where a test can look at whether the lock is held.
+// file with `unlinkSync`, so that call is where a test can look at whether the lock is held. Taking a lock
+// ends by removing its own temp file with `rmSync`, so that call is where a test can stop a command right
+// after it got the lock.
 vi.mock("node:fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs")>();
-	return { ...actual, fsyncSync: vi.fn(actual.fsyncSync), unlinkSync: vi.fn(actual.unlinkSync) };
+	return {
+		...actual,
+		fsyncSync: vi.fn(actual.fsyncSync),
+		unlinkSync: vi.fn(actual.unlinkSync),
+		rmSync: vi.fn(actual.rmSync),
+	};
 });
 
 const KEY = "tskey-auth-k1234567890CNTRL-abcdefghijklmnop";
@@ -44,6 +51,7 @@ const FROZEN = "2026-11-27T05:00:00.000Z";
 let box: ReturnType<typeof sandbox>;
 let realFsync: (fd: number) => void;
 let realUnlink: (path: fs.PathLike) => void;
+let realRm: (path: fs.PathLike, options?: fs.RmOptions) => void;
 const children: ChildProcess[] = [];
 let held: HeldConfigLock | undefined;
 
@@ -52,6 +60,7 @@ beforeEach(async () => {
 	const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
 	realFsync = actual.fsyncSync;
 	realUnlink = actual.unlinkSync;
+	realRm = actual.rmSync;
 });
 
 afterEach(() => {
@@ -59,6 +68,8 @@ afterEach(() => {
 	vi.mocked(fs.fsyncSync).mockImplementation(realFsync);
 	vi.mocked(fs.unlinkSync).mockReset();
 	vi.mocked(fs.unlinkSync).mockImplementation(realUnlink);
+	vi.mocked(fs.rmSync).mockReset();
+	vi.mocked(fs.rmSync).mockImplementation(realRm);
 	held?.child.kill("SIGKILL");
 	held = undefined;
 	for (const child of children.splice(0)) {
@@ -570,6 +581,60 @@ describe("forgetting the Tailscale secrets", () => {
 		expect((run.error as AgxCliError).message).toContain("Tailscale secrets lock");
 		expect((run.error as AgxCliError).message).not.toContain(KEY);
 		expect(readFileSync(secretsFile(), "utf8")).toBe(before);
+	});
+});
+
+describe("a forget whose lock was taken over while it was stopped", () => {
+	/** Run `meanwhile` once, right after the next lock is taken and before anything is done under it. */
+	function onceLocked(meanwhile: () => void): void {
+		let done = false;
+		vi.mocked(fs.rmSync).mockImplementation((path, options) => {
+			realRm(path, options);
+			// The temp file a lock is linked from is named after the lock file, with more after it.
+			if (!done && String(path).startsWith(`${lockFile()}.`)) {
+				done = true;
+				meanwhile();
+			}
+		});
+	}
+
+	const savedByTheOtherCommand = (): void =>
+		writeFileSync(
+			secretsFile(),
+			`${JSON.stringify({ version: 1, authKey: OTHER_KEY, oauthClientSecret: null, updatedAt: FROZEN })}\n`,
+		);
+
+	it("removes nothing and says so, when the other command took the lock, saved and let go", () => {
+		saveTailscaleSecret("default", { authKey: KEY });
+		onceLocked(() => {
+			realRm(lockFile(), { force: true });
+			savedByTheOtherCommand();
+		});
+
+		const error = errorOf(() => forgetTailscaleSecret("default"));
+
+		expect(error).toBeInstanceOf(AgxCliError);
+		expect((error as AgxCliError).exitCode).toBe(EXIT.config);
+		expect((error as AgxCliError).message).toMatch(/took over the Tailscale secrets lock/);
+		// What the other command saved is still there.
+		expect(stored()).toMatchObject({ authKey: OTHER_KEY });
+		expect(profileFiles()).toEqual(["tailscale.json"]);
+	});
+
+	it("does the same, and leaves the other command's lock alone, when that command still holds it", () => {
+		saveTailscaleSecret("default", { authKey: KEY });
+		onceLocked(() => {
+			realRm(lockFile(), { force: true });
+			writeFileSync(lockFile(), `${JSON.stringify({ pid: process.pid, host: hostname(), token: "the-other-command" })}\n`);
+			savedByTheOtherCommand();
+		});
+
+		const error = errorOf(() => forgetTailscaleSecret("default"));
+
+		expect(error).toBeInstanceOf(AgxCliError);
+		expect(stored()).toMatchObject({ authKey: OTHER_KEY });
+		expect(JSON.parse(readFileSync(lockFile(), "utf8")).token).toBe("the-other-command");
+		expect(profileFiles()).toEqual(["tailscale.json", "tailscale.json.lock"]);
 	});
 });
 

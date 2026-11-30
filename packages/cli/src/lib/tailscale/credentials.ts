@@ -104,5 +104,9 @@ export function forgetTailscaleSecret(profile: string): boolean {
 	if (!existsSync(dirname(path))) {
 		return false;
 	}
-	return withFileLock(path, SECRETS_LOCK, () => removePrivateFile(path));
+	return withFileLock(path, SECRETS_LOCK, () => {
+		// As before a save: a forget that was stopped long enough to lose its lock must not remove what another command saved.
+		assertFileLockHeld(path, SECRETS_LOCK);
+		return removePrivateFile(path);
+	});
 }
