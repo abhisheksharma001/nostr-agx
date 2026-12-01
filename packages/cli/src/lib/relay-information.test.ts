@@ -1,6 +1,7 @@
-import { createServer, type RequestListener, type Server } from "node:http";
+import http, { createServer, type RequestListener, type Server } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { askRelayVersion, localRelayHttpUrl } from "./relay-information";
 
 const servers: Server[] = [];
@@ -30,6 +31,8 @@ describe("localRelayHttpUrl", () => {
 	it.each([
 		["ws://127.0.0.1:7447", "http://127.0.0.1:7447/"],
 		["ws://127.0.0.1:7447/", "http://127.0.0.1:7447/"],
+		["ws://127.0.0.1:7447/relay", "http://127.0.0.1:7447/relay"],
+		["ws://127.0.0.1:7447/relay?x=1#frag", "http://127.0.0.1:7447/relay?x=1"],
 		["ws://localhost:7447", "http://localhost:7447/"],
 		["ws://[::1]:7447", "http://[::1]:7447/"],
 		["ws://127.0.0.1", "http://127.0.0.1/"],
@@ -105,6 +108,54 @@ describe("askRelayVersion", () => {
 			// An agx relay from before this check answers nothing to a plain request.
 		});
 		expect(await askRelayVersion(url, 200)).toEqual({ kind: "unanswered" });
+	});
+
+	it("says so when the answer starts but never finishes", async () => {
+		const url = await serve((_req, res) => {
+			res.writeHead(200, { "content-type": "application/nostr+json" });
+			res.write(`{"software":"${AGX}",`);
+		});
+		expect(await askRelayVersion(url, 200)).toEqual({ kind: "other" });
+	});
+
+	it("reads an answer of exactly 16 KB and no more", async () => {
+		const document = (bytes: number) => {
+			const head = `{"software":"${AGX}","version":"0.0.1","pad":"`;
+			return head + "x".repeat(bytes - head.length - 2) + `"}`;
+		};
+		const exactly = await serve((_req, res) => res.end(document(16 * 1024)));
+		expect(await askRelayVersion(exactly, 500)).toEqual({ kind: "agx", version: "0.0.1" });
+		const oneMore = await serve((_req, res) => res.end(document(16 * 1024 + 1)));
+		expect(await askRelayVersion(oneMore, 500)).toEqual({ kind: "other" });
+	});
+
+	it("closes its connection when nobody answers", async () => {
+		let closed = false;
+		const url = await serve((req) => {
+			req.socket.on("close", () => {
+				closed = true;
+			});
+		});
+		expect(await askRelayVersion(url, 200)).toEqual({ kind: "unanswered" });
+		await vi.waitFor(() => expect(closed).toBe(true), { timeout: 500 });
+	});
+
+	it("asks without the process-wide agent, which an environment proxy would reroute", async () => {
+		const url = await serve((_req, res) => res.end("{}"));
+		const original = http.request;
+		let seen: unknown;
+		http.request = ((...args: Parameters<typeof http.request>) => {
+			seen = args[1];
+			return original(...args);
+		}) as typeof http.request;
+		syncBuiltinESMExports();
+		try {
+			await askRelayVersion(url, 500);
+		} finally {
+			http.request = original;
+			syncBuiltinESMExports();
+		}
+		expect(seen).toMatchObject({ agent: false });
 	});
 
 	it("does not trust an error page that carries the document", async () => {

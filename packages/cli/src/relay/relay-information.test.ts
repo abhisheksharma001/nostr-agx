@@ -13,11 +13,18 @@ interface Answer {
 function ask(
 	host: string,
 	port: number,
-	options: { method?: string; headers?: Record<string, string> } = {},
+	options: { method?: string; path?: string; headers?: Record<string, string> } = {},
 ): Promise<Answer | null> {
 	return new Promise((resolve) => {
 		const req = request(
-			{ host, port, method: options.method ?? "GET", headers: options.headers, timeout: 300 },
+			{
+				host,
+				port,
+				path: options.path ?? "/",
+				method: options.method ?? "GET",
+				headers: options.headers,
+				timeout: 300,
+			},
 			(res) => {
 				let body = "";
 				res.setEncoding("utf8");
@@ -70,10 +77,17 @@ describe("a relay asked what it is (NIP-11)", () => {
 		}
 	});
 
-	it("gives a web page nothing it could read", async () => {
-		const answer = await ask("127.0.0.1", relay.port, {
-			headers: { ...NIP11, origin: "https://example.test" },
-		});
+	it("answers on whatever path it is asked at, as NIP-11 asks of the relay's own address", async () => {
+		const answer = await ask("127.0.0.1", relay.port, { path: "/relay?x=1", headers: NIP11 });
+		expect(answer?.status).toBe(200);
+		expect(JSON.parse(answer?.body ?? "null")).toMatchObject({ version: AGX_CLI_VERSION });
+	});
+
+	it.each([
+		["a page on another site asks", { origin: "https://example.test" }],
+		["no page asks", {}],
+	])("sends no CORS header when %s", async (_label, extra) => {
+		const answer = await ask("127.0.0.1", relay.port, { headers: { ...NIP11, ...extra } });
 		expect(answer?.status).toBe(200);
 		const names = Object.keys(answer?.headers ?? {});
 		expect(names.filter((name) => name.startsWith("access-control-"))).toEqual([]);
