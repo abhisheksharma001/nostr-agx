@@ -1491,7 +1491,9 @@ export class AgxClient {
 	 * first waits for a genuine result whose record is being removed: the result
 	 * is handed to its caller, or, if that removal fails, the caller is rejected
 	 * and the record stays. A request deadline that passes during that wait times
-	 * out as usual (its record is removed and a cancel is sent). */
+	 * out as usual (its record is removed and a cancel is sent). A plain `stop()`
+	 * called during that wait still rejects at once, so that result does not
+	 * reach its caller. */
 	async stop(opts?: { preservePending?: boolean }): Promise<void> {
 		this.running = false;
 		this.stopping = true;
