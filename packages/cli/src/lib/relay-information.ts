@@ -14,7 +14,9 @@ const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 /**
  * The plain HTTP address of a relay that runs on this machine, or null for any
  * other: a relay somewhere else is not asked, and neither is a `wss://` one, whose
- * certificate a local relay usually signs itself.
+ * certificate a local relay usually signs itself. The relay's own path and query are
+ * kept, as NIP-11 asks for the document at the relay's own address; the fragment is
+ * not.
  */
 export function localRelayHttpUrl(relay: string): string | null {
 	let url: URL;
@@ -27,8 +29,6 @@ export function localRelayHttpUrl(relay: string): string | null {
 		return null;
 	}
 	url.protocol = "http:";
-	url.pathname = "/";
-	url.search = "";
 	url.hash = "";
 	return url.toString();
 }
@@ -67,7 +67,9 @@ function classify(text: string): RelayAnswer {
 /**
  * Ask the relay at `url` what it is. Never rejects, reads at most 16 KB, and follows
  * no redirect. Uses `node:http` rather than `fetch`, which `agx doctor --local`'s
- * tests watch to be sure the hosted index is never contacted.
+ * tests watch to be sure the hosted index is never contacted. `agent: false` keeps
+ * the question off the process-wide agent, which `NODE_USE_ENV_PROXY=1` with
+ * `HTTP_PROXY` set would send to the proxy instead of this machine's relay.
  */
 export function askRelayVersion(url: string, timeoutMs = 2000): Promise<RelayAnswer> {
 	return new Promise((resolve) => {
@@ -81,7 +83,8 @@ export function askRelayVersion(url: string, timeoutMs = 2000): Promise<RelayAns
 				resolve(answer);
 			}
 		};
-		const req = request(url, { method: "GET", headers: { accept: NIP11_MEDIA_TYPE } }, (res) => {
+		const options = { method: "GET", agent: false, headers: { accept: NIP11_MEDIA_TYPE } };
+		const req = request(url, options, (res) => {
 			answered = true;
 			if (res.statusCode !== 200) {
 				finish({ kind: "other" });

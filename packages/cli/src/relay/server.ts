@@ -128,8 +128,9 @@ function attach(
 ): WebSocketServer {
 	const wss = new WebSocketServer({ server });
 	// NIP-11: say what this relay is to a plain GET that asks for it. Any other plain
-	// request is left as it was. No `Access-Control-*` header is sent on purpose, so a
-	// web page cannot read the answer; a command-line client can.
+	// request is left as it was. The `Access-Control-*` headers NIP-11 asks for are left
+	// out on purpose, so a page on another site cannot read the answer. A page that
+	// rebinds its DNS name to this machine can, until the relay checks `Host`.
 	server.on("request", (req: IncomingMessage, res: ServerResponse) => {
 		if (req.method !== "GET" || !(req.headers.accept ?? "").includes(NIP11_MEDIA_TYPE)) {
 			return;

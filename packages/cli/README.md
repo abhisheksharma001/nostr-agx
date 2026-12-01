@@ -762,8 +762,10 @@ holding the profile (`serve`, `ui` or `gateway`, say) is an older agx than the
 it names is an agx, then restart it with that same `agx`.
 
 The same goes for a relay. `agx relay` answers a plain HTTP request that asks
-for `application/nostr+json` (NIP-11) with its `software` and `version`, and
-sends no `Access-Control-*` header, so a web page cannot read it. For each
+for `application/nostr+json` (NIP-11) with its `software` and `version`. It
+leaves out the `Access-Control-*` headers NIP-11 asks for, so a page on another
+site cannot read the answer; a page that rebinds its DNS name to this machine
+still can, until the relay checks `Host`. For each
 `ws://` relay in your profile that runs on this machine and passed the probe,
 `doctor` asks, and warns when the relay is an older agx. It also warns when the
 relay answers nothing to that request: an `agx relay` from before this answer
