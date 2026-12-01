@@ -1,10 +1,11 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
 	createServer as createTlsServer,
 	type Server as TlsServer,
 } from "node:https";
 import type { AddressInfo } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
+import { NIP11_MEDIA_TYPE, relayInformation } from "../lib/relay-information.js";
 
 /**
  * A minimal in-process NIP-01 relay for local development.
@@ -126,6 +127,16 @@ function attach(
 	options: RelayOptions,
 ): WebSocketServer {
 	const wss = new WebSocketServer({ server });
+	// NIP-11: say what this relay is to a plain GET that asks for it. Any other plain
+	// request is left as it was. No `Access-Control-*` header is sent on purpose, so a
+	// web page cannot read the answer; a command-line client can.
+	server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+		if (req.method !== "GET" || !(req.headers.accept ?? "").includes(NIP11_MEDIA_TYPE)) {
+			return;
+		}
+		res.writeHead(200, { "content-type": NIP11_MEDIA_TYPE });
+		res.end(JSON.stringify(relayInformation()));
+	});
 	wss.on("connection", (socket) => {
 		const connectionSubscriptions = new Map<string, RelaySubscription>();
 		socket.on("close", () => {

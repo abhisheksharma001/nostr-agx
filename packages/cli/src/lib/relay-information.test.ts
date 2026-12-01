@@ -39,6 +39,7 @@ describe("localRelayHttpUrl", () => {
 
 	it.each([
 		["wss://localhost:7447"],
+		["ws://user:secret@127.0.0.1:7447"],
 		["ws://relay.example.com"],
 		["ws://127.0.0.1.example.test:7447"],
 		["ws://127.0.0.1@example.test:7447"],

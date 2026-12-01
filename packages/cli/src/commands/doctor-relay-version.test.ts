@@ -1,6 +1,6 @@
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { updateProfile } from "../lib/config.js";
 import { createIdentity, saveIdentity } from "../lib/identity.js";
@@ -145,14 +145,21 @@ describe("agx doctor and an agx relay started before an upgrade", () => {
 	});
 
 	it("does not ask a relay that does not pass its probe", async () => {
-		const spy = vi.spyOn(globalThis, "fetch");
-		try {
-			const { warning, relayCheck } = await doctor("ws://127.0.0.1:9", "--local");
-			expect(relayCheck?.verdict).toBe("fail");
-			expect(warning).toBeUndefined();
-			expect(spy).not.toHaveBeenCalled();
-		} finally {
-			spy.mockRestore();
-		}
+		// No WebSocket handling: the probe gets no EOSE, so this is not a relay. Only a
+		// request that asks for the NIP-11 document counts as being asked.
+		let asked = 0;
+		const server = createServer((req, res) => {
+			if (req.headers.accept === "application/nostr+json") {
+				asked += 1;
+			}
+			res.end(JSON.stringify({ software: AGX, version: "0.0.1" }));
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const { warning, relayCheck } = await doctor(url, "--local");
+		expect(relayCheck?.verdict).not.toBe("pass");
+		expect(warning).toBeUndefined();
+		expect(asked).toBe(0);
 	});
 });

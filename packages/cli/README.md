@@ -761,6 +761,14 @@ holding the profile (`serve`, `ui` or `gateway`, say) is an older agx than the
 `agx` you run `doctor` with, or did not record its version. Check that the pid
 it names is an agx, then restart it with that same `agx`.
 
+The same goes for a relay. `agx relay` answers a plain HTTP request that asks
+for `application/nostr+json` (NIP-11) with its `software` and `version`, and
+sends no `Access-Control-*` header, so a web page cannot read it. For each
+`ws://` relay in your profile that runs on this machine and passed the probe,
+`doctor` asks, and warns when the relay is an older agx. It also warns when the
+relay answers nothing to that request: an `agx relay` from before this answer
+existed does that, and so does any other relay that speaks only WebSocket.
+
 ### Only the local exchange: `agx doctor --local`
 
 The report above also needs the hosted index and a login, so it can fail while a
