@@ -107,6 +107,14 @@ describe("askRelayVersion", () => {
 		expect(await askRelayVersion(url, 200)).toEqual({ kind: "unanswered" });
 	});
 
+	it("does not trust an error page that carries the document", async () => {
+		const url = await serve((_req, res) => {
+			res.statusCode = 500;
+			res.end(JSON.stringify({ software: AGX, version: "0.0.1" }));
+		});
+		expect(await askRelayVersion(url, 500)).toEqual({ kind: "other" });
+	});
+
 	it("says nothing about a relay that is not there", async () => {
 		const url = await serve((_req, res) => res.end("{}"));
 		await Promise.all(
