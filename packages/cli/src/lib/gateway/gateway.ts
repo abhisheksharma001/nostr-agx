@@ -19,7 +19,7 @@ import { loadIdentity } from "../identity.js";
 import { createCollector } from "../inbox.js";
 import { acquireLock } from "../lock.js";
 import { profileDir } from "../paths.js";
-import { toHexPubkey } from "../peer.js";
+import { isPastedSecretKey, toHexPubkey } from "../peer.js";
 import { FileSeenStore, loadState, updateState } from "../state.js";
 import { MessageStore } from "../store/message-store.js";
 import { createTransport } from "../transport.js";
@@ -63,6 +63,9 @@ export interface GatewayOptions {
 	port?: number;
 	/** Inbox poll interval, ms. Default 3000. */
 	pollIntervalMs?: number;
+	/** Per-run Tailscale opt-in/out (`--tailscale`, `--without-tailscale`). */
+	tailscale?: boolean;
+	withoutTailscale?: boolean;
 	logger?: AgxLogger;
 	/** One line per thing the gateway did, for its console. */
 	log?: (line: string) => void;
@@ -123,6 +126,11 @@ function nowSec(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
+/** A request path or id as it may be quoted in an answer or a log line: never a pasted secret key. */
+function shown(value: string): string {
+	return isPastedSecretKey(value) ? "(a value with a secret key, not shown)" : value;
+}
+
 function bearer(req: IncomingMessage): string {
 	const header = req.headers.authorization ?? "";
 	return header.startsWith("Bearer ") ? header.slice(7).trim() : "";
@@ -136,9 +144,26 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 	const releaseLock = acquireLock(name);
 	let closed = false;
 	let stopGateway: (() => Promise<void>) | undefined;
+	/** Stops the transport (and with it, the run's Tailscale launcher and its
+	 * state directory). Idempotent; a no-op until the transport exists. Set up
+	 * separately from `stopGateway` so a failure during gateway construction —
+	 * before `stopGateway` is assigned — cannot orphan the launcher. */
+	let stopTransport: () => Promise<void> = async () => {};
 	try {
 		const state = loadState(name);
-		const transport = await createTransport(profile, identity, options.logger);
+		const transport = await createTransport(profile, identity, options.logger, {
+			profileName: name,
+			tailscale: options.tailscale,
+			withoutTailscale: options.withoutTailscale,
+		});
+		let transportStopped: Promise<void> | undefined;
+		stopTransport = () => {
+			// `liveDispatch: false` means client.stop() does NOT own the
+			// transport: only this explicit stop ends the Tailscale launcher and
+			// removes its per-run state directory.
+			transportStopped ??= transport.stop().catch(() => undefined);
+			return transportStopped;
+		};
 		const seen = new FileSeenStore(name);
 		// The newest messages only: the gateway runs for months.
 		const store = new MessageStore(profileDir(name), undefined, { claimSpool: true, maxMessages: MAX_HISTORY_MESSAGES });
@@ -191,6 +216,10 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 			relays: profile.relays,
 			signer: identity.signer,
 			transport,
+			// The transport's own implementation, not a fresh class: a bare
+			// `withHandshakeTimeout` carries no SOCKS agent, so with Tailscale on
+			// the gateway's agent-card lookups would dial the relay directly.
+			ws: transport.webSocket,
 			requester,
 			guard: new AutoReplyGuard(),
 			recordSent: (message) => {
@@ -494,7 +523,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 				return;
 			}
 			if (!path.startsWith("/v1/")) {
-				throw new ApiError(404, "not_found", `No route for ${method} ${path}`);
+				throw new ApiError(404, "not_found", `No route for ${method} ${shown(path)}`);
 			}
 			const keyId = verifyGatewayKey(name, bearer(req));
 			if (keyId === null) {
@@ -608,14 +637,14 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 				if (method === "GET") {
 					const subscription = subscriptions.get(id);
 					if (!subscription) {
-						throw new ApiError(404, "not_found", `No subscription ${id}`);
+						throw new ApiError(404, "not_found", `No subscription ${shown(id)}`);
 					}
 					sendJson(res, 200, viewOf(subscription));
 					return;
 				}
 				if (method === "DELETE") {
 					if (!subscriptions.delete(id)) {
-						throw new ApiError(404, "not_found", `No subscription ${id}`);
+						throw new ApiError(404, "not_found", `No subscription ${shown(id)}`);
 					}
 					advertise();
 					log(`UNSUB ${id}`);
@@ -624,7 +653,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					return;
 				}
 			}
-			throw new ApiError(404, "not_found", `No route for ${method} ${path}`);
+			throw new ApiError(404, "not_found", `No route for ${method} ${shown(path)}`);
 		};
 
 		const server: Server = createServer((req, res) => {
@@ -637,7 +666,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					sendError(res, error);
 					return;
 				}
-				log(`API error on ${req.method} ${req.url}: ${error instanceof Error ? error.message : String(error)}`);
+				log(`API error on ${req.method} ${shown(req.url ?? "")}: ${error instanceof Error ? error.message : String(error)}`);
 				sendError(res, new ApiError(500, "internal_error", "The gateway could not complete the request"));
 			});
 		});
@@ -690,6 +719,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 				log(`DROP  ${queue.pending()} message and receipt deliveries not made before stopping (they are in agx inbox)`);
 			}
 			await client.stop().catch(() => undefined);
+			await stopTransport();
 		};
 
 		const recovered = await requester.restore();
@@ -745,6 +775,10 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 		};
 	} catch (error) {
 		await stopGateway?.().catch(() => undefined);
+		// Covers a failure between the transport's creation and `stopGateway`'s
+		// assignment (a state store that cannot be created, say): without this
+		// the Tailscale launcher outlives the failed start and leaks its state.
+		await stopTransport();
 		releaseLock();
 		throw error;
 	}
