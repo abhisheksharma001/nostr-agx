@@ -101,9 +101,10 @@ function loadNodeSha256(
 	return Promise.resolve()
 		.then(importCrypto)
 		.then((m) => {
-			const createHash = (m as { createHash?: unknown } | null)?.createHash;
-			if (typeof createHash !== "function") return null;
-			// A build without SHA-256 throws here, once, not in the middle of a wrap.
+			const { createHash } = m as typeof import("node:crypto");
+			// Try SHA-256 once, here: a module without createHash, or a build with
+			// SHA-256 switched off, throws now (and is caught below), not in the
+			// middle of a wrap.
 			createHash("sha256");
 			return () => fromNodeHash(createHash("sha256"));
 		})
