@@ -16,8 +16,8 @@ import { localSigner } from "./signer";
  * the JavaScript hash) or with the JavaScript hash it always used. The wrap
  * that comes out must be byte for byte the same either way: same nonce, same
  * id. The vectors below were mined with the JavaScript hash on `main` before
- * this change and are pinned here, so a different nonce shows up as a failure
- * instead of as relays refusing wraps.
+ * this change and are pinned here, so a hash that disagrees with the
+ * JavaScript one fails in these tests, not as a wrap that cannot be sent.
  */
 
 const PUBKEY = "ab".repeat(32);
@@ -95,6 +95,25 @@ describe.each([
 		expect(getEventHash(mined)).toBe(v.id);
 	});
 
+	it.skipIf(!useNode)(
+		"does the hashing with node:crypto's own copy of the hash state",
+		async () => {
+			// Same answer from two hashes proves nothing about WHICH one worked.
+			// Every attempt copies the hashed prefix, so a miner that is really
+			// on node:crypto copies on node:crypto's Hash, once per attempt.
+			const newHash = await hasher();
+			const copy = vi.spyOn(nodeCrypto.Hash.prototype, "copy");
+			try {
+				copy.mockClear();
+				__mineWrapForTests(template(3000), PUBKEY, 12, newHash);
+				// The pinned nonce for this body is 176: 176 attempts.
+				expect(copy.mock.calls.length).toBeGreaterThanOrEqual(176);
+			} finally {
+				copy.mockRestore();
+			}
+		},
+	);
+
 	it("gives the same answer when asked twice in a row (no state carried over)", async () => {
 		const newHash = await hasher();
 		const first = __mineWrapForTests(template(3000), PUBKEY, 12, newHash);
@@ -119,6 +138,21 @@ describe.each([
 	});
 });
 
+/** A stand-in for a `node:crypto` that has `createHash` but hashes wrongly:
+ * it can be copied and finished, and always answers 32 zero bytes. */
+function wrongHash(): {
+	update(): unknown;
+	copy(): unknown;
+	digest(): Uint8Array;
+} {
+	const hash = {
+		update: () => hash,
+		copy: () => wrongHash(),
+		digest: () => new Uint8Array(32),
+	};
+	return hash;
+}
+
 describe("loading node:crypto", () => {
 	it("hands back a hash when node:crypto is there", async () => {
 		const loaded = await __loadNodeSha256ForTests();
@@ -137,6 +171,24 @@ describe("loading node:crypto", () => {
 					},
 				}),
 		],
+			[
+				// What a browser bundler's crypto stand-in looks like: it can make a
+				// hash and finish it, but mining copies the hashed prefix every time.
+				"its hash cannot be copied",
+				() =>
+					Promise.resolve({
+						createHash: () => ({
+							update() {
+								return this;
+							},
+							digest: () => new Uint8Array(32),
+						}),
+					}),
+			],
+			[
+				"its SHA-256 gives a different answer from the JavaScript one",
+				() => Promise.resolve({ createHash: () => wrongHash() }),
+			],
 	])("answers null, so mining falls back to the JavaScript hash, when %s", async (_what, importer) => {
 		expect(await __loadNodeSha256ForTests(importer as never)).toBeNull();
 	});
@@ -155,6 +207,7 @@ describe("a wrap made by wrapRumor", () => {
 
 	it("is mined with node:crypto when it is available", async () => {
 		const spy = vi.spyOn(nodeCrypto, "createHash");
+		const copy = vi.spyOn(nodeCrypto.Hash.prototype, "copy");
 		syncBuiltinESMExports();
 		try {
 			vi.resetModules();
@@ -162,12 +215,16 @@ describe("a wrap made by wrapRumor", () => {
 			// call made after that can be the mining itself.
 			await sendOnce();
 			const callsBefore = spy.mock.calls.length;
+			const copiesBefore = copy.mock.calls.length;
 			expect(callsBefore).toBeGreaterThan(0);
 			const { event } = await sendOnce();
 			expect(getPow(event.id)).toBeGreaterThanOrEqual(AGX_POW_BITS);
 			expect(spy.mock.calls.length).toBeGreaterThan(callsBefore);
 			expect(spy).toHaveBeenLastCalledWith("sha256");
+			// Calling createHash is not mining with it: the attempts copy the hash.
+			expect(copy.mock.calls.length).toBeGreaterThan(copiesBefore);
 		} finally {
+			copy.mockRestore();
 			spy.mockRestore();
 			syncBuiltinESMExports();
 		}
