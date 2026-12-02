@@ -1,5 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
 	type Event,
 	finalizeEvent,
@@ -90,11 +90,17 @@ function fromNodeHash(hash: import("node:crypto").Hash): Sha256State {
 	};
 }
 
+/** Two short pieces hashed once at load time to check `node:crypto`. */
+const PROBE_START = new TextEncoder().encode("agx-pow-probe-");
+const PROBE_END = new TextEncoder().encode("end");
+
 /** `node:crypto`'s SHA-256 is native code, about ten times faster than the
  * JavaScript one on a large body, so mining a long message does not hold up the
  * event loop for seconds. It is loaded lazily and may be absent (a browser or
- * edge runtime): then, and if SHA-256 is switched off, this answers `null` and
- * mining uses the JavaScript hash. Both give the same nonce and id. */
+ * edge runtime). This answers `null`, and mining uses the JavaScript hash, when
+ * `node:crypto` cannot be loaded, has no `createHash`, has SHA-256 switched off,
+ * cannot copy a hash state, or does not give the same SHA-256 as the JavaScript
+ * one. Otherwise both give the same nonce and id. */
 function loadNodeSha256(
 	importCrypto: () => Promise<unknown> = () => import("node:crypto"),
 ): Promise<NewSha256 | null> {
@@ -102,11 +108,15 @@ function loadNodeSha256(
 		.then(importCrypto)
 		.then((m) => {
 			const { createHash } = m as typeof import("node:crypto");
-			// Try SHA-256 once, here: a module without createHash, or a build with
-			// SHA-256 switched off, throws now (and is caught below), not in the
-			// middle of a wrap.
-			createHash("sha256");
-			return () => fromNodeHash(createHash("sha256"));
+			const make: NewSha256 = () => fromNodeHash(createHash("sha256"));
+			// Do here, once, exactly what mining does with the hash: hash a prefix,
+			// copy it, finish the copy. A module without createHash, with SHA-256
+			// switched off, or whose hash cannot be copied (a browser bundler's
+			// shim) throws now and is caught below, not in the middle of a wrap.
+			// An answer that differs from the JavaScript SHA-256 is not trusted.
+			const got = make().update(PROBE_START).clone().update(PROBE_END).digest();
+			const want = nobleSha256().update(PROBE_START).update(PROBE_END).digest();
+			return bytesToHex(got) === bytesToHex(want) ? make : null;
 		})
 		.catch(() => null);
 }
