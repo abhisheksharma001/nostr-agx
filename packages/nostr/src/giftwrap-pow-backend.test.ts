@@ -177,12 +177,17 @@ describe("loading node:crypto", () => {
 				"its hash cannot be copied",
 				() =>
 					Promise.resolve({
-						createHash: () => ({
-							update() {
-								return this;
-							},
-							digest: () => new Uint8Array(32),
-						}),
+						// Hashes correctly, so only the missing copy() can give it away.
+						createHash: (name: string) => {
+							const real = nodeCrypto.createHash(name);
+							return {
+								update(data: Uint8Array) {
+									real.update(data);
+									return this;
+								},
+								digest: () => real.digest(),
+							};
+						},
 					}),
 			],
 			[
