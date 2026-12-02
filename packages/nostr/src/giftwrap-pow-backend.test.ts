@@ -158,9 +158,15 @@ describe("a wrap made by wrapRumor", () => {
 		syncBuiltinESMExports();
 		try {
 			vi.resetModules();
+			// The first wrap loads node:crypto, which tries SHA-256 once. Only a
+			// call made after that can be the mining itself.
+			await sendOnce();
+			const callsBefore = spy.mock.calls.length;
+			expect(callsBefore).toBeGreaterThan(0);
 			const { event } = await sendOnce();
 			expect(getPow(event.id)).toBeGreaterThanOrEqual(AGX_POW_BITS);
-			expect(spy).toHaveBeenCalledWith("sha256");
+			expect(spy.mock.calls.length).toBeGreaterThan(callsBefore);
+			expect(spy).toHaveBeenLastCalledWith("sha256");
 		} finally {
 			spy.mockRestore();
 			syncBuiltinESMExports();
