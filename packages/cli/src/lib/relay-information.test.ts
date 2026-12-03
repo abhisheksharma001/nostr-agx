@@ -103,6 +103,33 @@ describe("askRelayVersion", () => {
 		expect(await askRelayVersion(url, 500)).toEqual({ kind: "other" });
 	});
 
+	// A string, a number or a list has no `software` of its own, so each is lent one for
+	// the length of the test: only the plain-object check then keeps it from being read.
+	const notPlainObjects: Array<[string, string, object]> = [
+		["a string", '"agx"', String.prototype],
+		["a number", "7", Number.prototype],
+		["a list", "[]", Array.prototype],
+	];
+	it.each(notPlainObjects)(
+		"does not read %s as a relay document",
+		async (_label, body, prototype) => {
+			const url = await serve((_req, res) => res.end(body));
+			Object.defineProperty(prototype, "software", { value: AGX, configurable: true });
+			try {
+				expect(await askRelayVersion(url, 500)).toEqual({ kind: "other" });
+			} finally {
+				Reflect.deleteProperty(prototype, "software");
+			}
+		},
+	);
+
+	it("settles a document that is only null without waiting for the time limit", async () => {
+		const url = await serve((_req, res) => res.end("null"));
+		const started = Date.now();
+		expect(await askRelayVersion(url, 10_000)).toEqual({ kind: "other" });
+		expect(Date.now() - started).toBeLessThan(4000);
+	});
+
 	it("says so when nothing is answered in time", async () => {
 		const url = await serve(() => {
 			// An agx relay from before this check answers nothing to a plain request.
