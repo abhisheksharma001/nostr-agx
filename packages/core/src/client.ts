@@ -1532,11 +1532,13 @@ export class AgxClient {
 	 * first waits for a genuine result whose record is being removed: the result
 	 * is handed to its caller, or, if that removal fails, the caller is rejected
 	 * and the record stays. A request deadline that passes during that wait times
-	 * out as usual (its record is removed and a cancel is sent). A plain `stop()`
-	 * called during that wait still rejects at once, so that result does not
-	 * reach its caller. A request made with `spawnOf` is the exception: if the
-	 * stop starts before it has taken its handler's task slot back, it is
-	 * rejected and the result is lost. */
+	 * out as usual: its record is removed and a cancel is sent, though with an
+	 * asynchronous `remove()` both can finish after the stop has returned. A plain
+	 * `stop()` called during that wait still rejects at once, so that result does
+	 * not reach its caller. A request made with `spawnOf` from a handler running
+	 * on this client is the exception: a stop that starts before the request has
+	 * taken that handler's task slot back rejects it, and if the record of its
+	 * result has been removed, that result is lost. */
 	async stop(opts?: { preservePending?: boolean }): Promise<void> {
 		this.running = false;
 		this.stopping = true;
