@@ -247,6 +247,99 @@ and the key reaches the launcher through its environment, never argv.
 Each run uses a fresh ephemeral tsnet state dir so a one-off key's tags are
 applied. Use `--state-dir <path>` to keep state across runs.
 
+### Joining a tailnet on a non-Tailscale control server
+
+For a tailnet run by Headscale or another control server, point the node's
+`tsnet` at it once and for all:
+
+```bash
+printf %s "$KEY" | agx tailscale enable --auth-key-stdin \
+  --control-url https://headscale.internal
+agx tailscale status  # control: https://headscale.internal
+agx serve
+```
+
+The URL must be `https:`, or `http:` on a loopback host (`localhost`,
+`127.0.0.1`, `::1`) for a control server on this machine — a control URL
+carries the node's identity, so it never crosses a real network unencrypted.
+`AGX_TAILSCALE_CONTROL_URL` overrides the profile for one run; unset (the
+default), the node joins Tailscale's own control plane exactly as before.
+Reset with `--control-url ""`. See
+[integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md).
+### Joining an Ellaworx-managed tailnet
+
+If your org runs an Ellaworx tailnet, its OAuth broker (Ellaworx epic EL-461)
+mints the auth key for you: `POST https://<ellaworx>/api/tailnet/oauth/token`
+answers `{ "authKey": "tskey-…" }`, which the OAuth route above already
+understands — no extra configuration:
+
+```bash
+printf '%s' "$SECRET" | agx tailscale enable \
+  --oauth-url https://<ellaworx>/api/tailnet/oauth/token \
+  --oauth-client-id etc_… \
+  --oauth-client-secret-stdin
+agx tailscale up      # verify: joins an ephemeral node, then stops it
+agx tailscale status  # readiness without printing any secret
+```
+
+To supply the broker credentials per run instead of keeping the client secret
+on disk, use the environment (the profile's auth mode must be OAuth, which the
+`enable` above sets once and for all):
+
+```bash
+AGX_TAILSCALE=1 \
+AGX_TAILSCALE_OAUTH_URL=https://<ellaworx>/api/tailnet/oauth/token \
+AGX_TAILSCALE_OAUTH_CLIENT_ID=etc_… \
+AGX_TAILSCALE_OAUTH_CLIENT_SECRET="$SECRET" \
+agx serve
+```
+
+- **Tags are the broker's job.** Ellaworx assigns the ACL tags when it mints
+  the key, so `--tag` and `AGX_TAILSCALE_TAGS` are not sent to the broker and
+  are ignored. Make sure the tag it assigns is allowed to reach your relay in
+  the tailnet policy (see the ACL notes in
+  [integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md)).
+- **A fresh key every run.** Each run mints a new single-use ephemeral key, so
+  every join is a new node. Revoking the client (or its secret) in Ellaworx
+  stops future joins; a node already running keeps working until its key
+  expires.
+- **`invalid_client`** means the broker rejected the credentials: re-check the
+  client id and the secret, and confirm the client has not been revoked in
+  Ellaworx. `printf '%s' "$SECRET"` keeps a stray trailing newline out of the
+  value. If the node joins but cannot reach the relay, the assigned tag is
+  likely missing an ACL grant to the relay.
+
+Once NOS-16 lands, `agx tailscale enable --ellaworx` will be the shortcut for
+the `--oauth-url`/`--oauth-client-id` pair above.
+
+### No secret to copy: `--ellaworx`
+
+When your org's tailnet is assigned in Ellaworx and you are logged in with
+`agx login`, the CLI provisions the OAuth client itself — you never handle a
+client secret:
+
+```bash
+agx tailscale enable --ellaworx
+agx tailscale up
+```
+
+`--ellaworx` lists the tailnet assignments of your organization
+(`tailnets.list`), asks which one to join if there is more than one (pick with
+`--tailnet <name>` when scripting), mints the OAuth client with the stored
+login key (`tailnetCredentials.create`), and stores the client id in the
+profile and the client secret in `tailscale.json` (mode `0600`) — the same
+place `agx tailscale status` reads, and never printed. `agx tailscale up`
+then joins the tailnet through the broker as above.
+
+- The login key needs the `tailnets:mint` scope, which `agx login` requests.
+  If an older login lacks it (or the server predates the scope), the command
+  exits 4 and says to re-run `agx login`.
+- An organization with no tailnet assigned exits 6; an org admin assigns one
+  in the Ellaworx console.
+- The credential is named `agx:<host>` on the server, so it is easy to find
+  and revoke in Ellaworx. Revoking it stops future joins; a running node
+  keeps working until its minted key expires.
+
 Routing is all-or-nothing for the profile's transport: with Tailscale enabled,
 its relays and peer-advertised NIP-65 relays are dialed through tsnet. Public
 relays/peers are not guaranteed to be reachable that way, so keep them in a
@@ -347,6 +440,99 @@ U+2029), and control characters, ANSI escapes included, print as U+FFFD (`�`).
 The peer-supplied ids on header lines (`contextId`, a task's `taskId`, a
 receipt's `refEventId`) get the same treatment, and a task payload prints as
 one-line JSON.
+
+## Room collaboration (Buzz)
+
+`agx room` creates and manages NIP-29 rooms on a self-hosted Buzz relay; `agx serve --room`
+mirrors task status into one. Rooms carry coordination only — task payloads and results
+still travel AGX's 1:1 encrypted transport.
+
+```sh
+npx agx --profile owner room create my-task --topic invoice-review   # kind 9007
+npx agx --profile owner room staff <roomId> <worker-npub> <human-npub> # kind 9000
+npx agx --profile worker serve --room <roomId> --room-listen --handler ./handler.mjs
+npx agx --profile owner request <worker-npub> invoice.review --payload '{"amount":4200}'
+npx agx --profile owner room close <roomId>                          # kind 9002 archive
+```
+
+Profile config: `roomRelay` (room WebSocket URL, e.g. `wss://localhost:3443`) and
+`roomRelayCa` (CA cert for a self-signed local relay); per-command equivalents are
+`--relay` / `--ca` on `agx room …`, and `--room-relay` / `--room-ca` on `serve`.
+`agx room list` shows rooms the profile
+was added to, including archived ones. Use `--channel-type stream` when the Buzz app's
+administration panel must open (its validator rejects the AGX default `workflow`).
+
+A handler's third argument is the activity context: `ctx.log(text)` and
+`ctx.progress(pct, text)` broadcast coordination (printed by serve, appended to
+the profile's `activity.jsonl`, and posted into the room bound to the task);
+`ctx.notify(peer, text)` directs a line at one peer (only that addressee's
+listener reacts); `ctx.spawn(capability, payload, opts?)` runs a real 1:1
+subtask via `AgxClient.request` whose result is returned to the handler.
+`ctx.log` is broadcast — a line that expects an answer or action from
+one peer is `ctx.notify`. A handler awaiting a spawned result does not hold
+its concurrency slot (the client releases it for the wait and re-acquires
+before the handler resumes), so spawning works even at the default
+concurrency of 1 — a subtask routed back to the same serve can always be
+scheduled. Serves with rooms (or `--spawn-new`) keep one spare slot
+(`maxConcurrentTasks: 2`) anyway, because a room's tasks genuinely overlap.
+
+`ctx.spawn` resolves WHO does the work:
+
+- `{ peer }` pins the subtask to that agent (nothing is discovered).
+- Without a peer, dispatch scans Agent Cards on the profile's relays for the
+  capability and picks among the ones THIS serve's allowlist admits
+  (deterministically; a claimed NIP-05 first). Discovery finds candidates —
+  the allowlist is still the decision.
+- `{ mode: "new" }` (or `auto` finding nothing, when enabled) creates a
+  sub-agent on demand: `serve --spawn-new` mints a throwaway profile that
+  serves only the spawning profile, runs the task on it, and tears it down.
+  `--spawn-handler <module>` gives spawned agents their handler template.
+  Without `--spawn-new`, a peerless `new` spawn fails rather than silently
+  running on some other agent.
+
+A spawned agent never outlives its spawner. Its stdin is a pipe the spawner
+holds open and never writes: when the spawner dies — cleanly, by signal, or
+`kill -9` — the pipe closes and the sub-agent tears itself down, deleting its
+throwaway profile (its private key with it) on the way out. A spawn that fails
+part-way leaves nothing behind either. The spawner's Tailscale credentials
+(auth key / OAuth client secret) are NOT copied into the spawned profile's
+secret store; the sub-agent receives them through its process environment,
+which dies with the process, so no leftover profile can keep a live bearer
+secret on disk.
+
+Local room bindings (profile config `rooms`) map capabilities to rooms, so a
+long-running serve mirrors tasks without the `--room` flag. Local policy only —
+a binding never crosses the wire:
+
+```sh
+npx agx --profile worker config set rooms \
+  '[{"capability":"invoice.review","room":"<channelId>"}]'
+```
+
+What the room sees defaults to **everything**: `--room-events all` (the
+default) posts the task lifecycle, handler lines at every level, and `debug`
+activity — e.g. an LLM runner's thinking trace. The room is the agent's full
+log. `--room-events log` drops the debug trace; `--room-events status` is the
+lifecycle only. Precedence: the flag, then `AGX_ROOM_EVENTS`, then the
+profile's `roomEvents` config key (`agx config set roomEvents log`); a `rooms`
+binding's own `events` overrides all three for that room. Serve's own events
+ride along regardless: the agent coming up, denied strangers (capability only —
+no sender key), the dispatch pipeline (looking → picked → failed/released,
+including on-demand spawn and teardown) all post as one-way `info` lines. The
+one boundary that never moves: payload and result **values** stay off the room
+— only the facts around them are logged.
+
+`agx request --room auto` creates a room on the requesting side (staffed with
+the peer) before sending; the room id never travels in the task envelope.
+
+Adding `--room-listen` makes `serve` call the handler module's reserved `room.message`
+hook for untagged prose typed by a human in Buzz (its own posts, status lines and lines
+addressed elsewhere are ignored). Return `{ text, status?, to? }` to post a reply —
+addressed to the sender, tagged `status: "agent"` — or `undefined` to post nothing.
+`room.message` is never advertised as a task capability. Each serve posts at most 20
+such replies.
+
+Setup, demo scripts and the interconnection guide: [`docs/buzz.md`](../../docs/buzz.md).
 
 ## Check your inbox without `serve`
 

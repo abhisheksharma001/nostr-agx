@@ -1780,6 +1780,26 @@ describe("AgxClient task request/response", () => {
 		expect(bob.capabilities()).toEqual(["other.task"]);
 	});
 
+	it.each([
+		["exclusiveMinimum at maximum", { exclusiveMinimum: 4, maximum: 4 }],
+		["minimum at exclusiveMaximum", { minimum: 4, exclusiveMaximum: 4 }],
+	])("refuses a contract whose schema has bounds that cannot both hold: %s", (_name, bounds) => {
+		const bob = new AgxClient({ transport: bus.transport(BOB) });
+		bob.handle("other.task", () => null);
+		for (const contract of [
+			{
+				description: "Review an invoice",
+				inputSchema: { type: "object", properties: { amount: bounds } },
+			},
+			{ description: "Review an invoice", outputSchema: bounds },
+		]) {
+			expect(() => bob.handle("invoice.review", () => null, contract)).toThrow(
+				/AGX handler invoice\.review contract: invoice\.review (input|output)Schema: .*(minimum|maximum)/,
+			);
+		}
+		expect(bob.capabilities()).toEqual(["other.task"]);
+	});
+
 	it("refuses an unknown contract field at registration", () => {
 		const bob = new AgxClient({ transport: bus.transport(BOB) });
 		const contract = {
@@ -4178,6 +4198,74 @@ describe("AgxClient runs tasks side by side when asked to", () => {
 		expect(most).toBe(2);
 		await alice.pump();
 		await expect(Promise.all(results)).resolves.toEqual(["ok", "ok", "ok"]);
+	});
+
+	it("lets a handler spawn a subtask back onto itself at the default concurrency of 1", async () => {
+		const agent = new AgxClient({
+			transport: bus.transport(ALICE),
+			authorize: "accept-all",
+		});
+		// The documented spawn modes route a subtask back to a serve: a handler
+		// that awaits `ctx.spawn` while its own slot is held. With one slot the
+		// subtask (and on a poll-only transport, the subtask's result) could
+		// never be pumped — the parent timed out every time.
+		agent.handle("outer", (task) =>
+			agent.request(ALICE, "inner", { n: 1 }, {
+				spawnOf: { from: task.from, taskId: task.taskId },
+			}),
+		);
+		agent.handle("inner", (task) => ({ echoed: (task.payload as { n: number }).n }));
+		const caller = new AgxClient({ transport: bus.transport(BOB), authorize: "accept-all" });
+		const result = caller.request(ALICE, "outer", {});
+
+		// Pump 1 dispatches the outer task, whose handler parks on its spawn —
+		// releasing the only slot. Pump 2 runs the subtask. Pump 3 delivers the
+		// subtask's result, which wakes the parked outer task.
+		await agent.pump();
+		await agent.pump();
+		await agent.pump();
+		await agent.tasksSettled();
+		await caller.pump();
+		await expect(result).resolves.toEqual({ echoed: 1 });
+		await agent.stop();
+		await caller.stop();
+	});
+
+	it("does not stall when every slot is held by a handler waiting on its spawn", async () => {
+		const agent = new AgxClient({
+			transport: bus.transport(ALICE),
+			authorize: "accept-all",
+			maxConcurrentTasks: 2,
+		});
+		agent.handle("outer", (task) =>
+			agent.request(ALICE, "inner", { i: (task.payload as { i: number }).i }, {
+				spawnOf: { from: task.from, taskId: task.taskId },
+			}),
+		);
+		agent.handle("inner", (task) => ({ inner: (task.payload as { i: number }).i }));
+		const caller = new AgxClient({ transport: bus.transport(BOB), authorize: "accept-all" });
+		const results = [1, 2, 3].map((i) => caller.request(ALICE, "outer", { i }));
+		while ((bus.inbox.get(ALICE) ?? []).length < 3) {
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		}
+
+		// Three concurrent parents, two slots: before the fix, every slot ended
+		// up held by a parent parked on a subtask this same serve must run, and
+		// everything stalled until timeout. Parked parents hold no slot, so the
+		// subtasks interleave with them and all three complete.
+		for (let i = 0; i < 8; i++) {
+			await agent.pump();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		await agent.tasksSettled();
+		await caller.pump();
+		await expect(Promise.all(results)).resolves.toEqual([
+			{ inner: 1 },
+			{ inner: 2 },
+			{ inner: 3 },
+		]);
+		await agent.stop();
+		await caller.stop();
 	});
 
 	it("does not start or mark queued tasks handled after stop", async () => {
