@@ -158,6 +158,11 @@ describe("askRelayVersion", () => {
 		expect(seen).toMatchObject({ agent: false });
 	});
 
+	it("does not take a hang-up for silence", async () => {
+		const url = await serve((req) => req.socket.destroy());
+		expect(await askRelayVersion(url, 500)).toEqual({ kind: "other" });
+	});
+
 	it("does not trust an error page that carries the document", async () => {
 		const url = await serve((_req, res) => {
 			res.statusCode = 500;

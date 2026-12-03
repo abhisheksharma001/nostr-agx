@@ -327,9 +327,10 @@ function probeRelay(url: string, timeoutMs = 4000): Promise<RelayProbe> {
 /**
  * A relay started before an upgrade keeps its old code too. Asks a configured relay
  * that runs on this machine and answered the probe what it is, and warns when it is
- * an agx older than this one. A relay that answers nothing to a plain request is
- * also reported: an agx relay from before this check does exactly that, and so does
- * any other relay that speaks only WebSocket. Never more than a warning.
+ * an agx older than this one. A relay that sends nothing back in time is also
+ * reported: an agx relay from before this check does exactly that, and so does any
+ * other relay that leaves a plain request open. One that answers with another
+ * status, or closes the connection, is not. Never more than a warning.
  */
 async function localRelayCheck(relay: string): Promise<Check | null> {
 	const url = localRelayHttpUrl(relay);

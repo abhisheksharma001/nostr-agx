@@ -953,9 +953,11 @@ leaves out the `Access-Control-*` headers NIP-11 asks for, so a page on another
 site cannot read the answer; a page that rebinds its DNS name to this machine
 still can, until the relay checks `Host`. For each
 `ws://` relay in your profile that runs on this machine and passed the probe,
-`doctor` asks, and warns when the relay is an older agx. It also warns when the
-relay answers nothing to that request: an `agx relay` from before this answer
-existed does that, and so does any other relay that speaks only WebSocket.
+`doctor` asks, and warns when the relay is an older agx. It also warns when
+nothing at all comes back within 2 seconds: an `agx relay` from before this
+answer existed does that, and so does any other relay that leaves such a request
+open without answering it. A relay that answers with a status other than 200
+(`426 Upgrade Required`, say), or closes the connection instead, is not reported.
 
 ### Only the local exchange: `agx doctor --local`
 
