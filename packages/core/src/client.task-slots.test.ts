@@ -316,4 +316,30 @@ describe("AgxClient task slots when a task has more than one wait", () => {
 		expect(await worker.sideBySide()).toBe(1);
 		await worker.client.stop();
 	});
+
+	it("queues again when a task waits a second time after a queued grant", async () => {
+		const worker = await startWorker();
+		const first = gate();
+		const second = gate();
+		worker.client.handle("parent", async (task) => {
+			await worker.spawn(task, "a");
+			await worker.spawn(task, "b");
+			return "done";
+		});
+		worker.client.handle("hold-1", () => first.opened);
+		worker.client.handle("hold-2", () => second.opened);
+		await worker.task("parent");
+		await worker.task("hold-1");
+		await worker.answer("a"); // queues for the slot "hold-1" has
+		first.open();
+		await settle(); // the grant resumes the task, which spawns "b" and parks
+		await worker.task("hold-2");
+		await worker.answer("b"); // queues again, behind "hold-2"
+		expect(worker.resultOf("parent")).toBeUndefined();
+		second.open();
+		await settle();
+		expect(worker.resultOf("parent")).toMatchObject({ status: "completed" });
+		expect(await worker.sideBySide()).toBe(1);
+		await worker.client.stop();
+	});
 });
