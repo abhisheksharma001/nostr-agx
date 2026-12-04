@@ -6,10 +6,10 @@ import type { AgxIncomingMessage, AgxTransport } from "./transport";
 import { TASK_CONTENT_TYPE } from "./wire";
 
 // An owner can change who is allowed while a task is still waiting: in the
-// queue, for a free slot, or for the requester's answer. These tests pin that
-// `authorize` is asked again at the two points where a waiting task would go on
-// (start, resume), and that a "no" ends the task the way a "no" at intake does:
-// nothing is sent to the peer, and the request goes to `onMessage`.
+// queue for a free slot, for the requester's answer, or for a subtask its
+// handler awaits. These tests pin that `authorize` is asked again before a task
+// goes on after any of those waits, and that a "no" ends the task silently:
+// nothing more is sent to the peer, and the request goes to `onMessage`.
 
 const BOB = "bob";
 const X = "peer-x";

@@ -141,20 +141,25 @@ export interface AgxClientOptions {
 	 * accept every peer deliberately.
 	 *
 	 * The hook can be asked about the same request more than once. A task that
-	 * waited (in the queue for a free slot, for its requester's input, or for a
-	 * subtask its handler awaited through `request`'s `spawnOf`) is asked about
-	 * again, with the same context plus `recheck: true`, just before its handler
-	 * starts or goes on. So is a task whose wait for input ended without an
-	 * answer, or whose subtask failed or was cut off by a stop, before its handler
-	 * gets the error. Subtasks that end while an ask is outstanding share it. Give
-	 * the same answer each time unless the owner has changed their mind, and keep
-	 * no one-shot side effects in the hook; a host that records handled requests
-	 * can tell a later ask by `recheck`. A task that never waits is asked about
-	 * once, and a handler that is already running is not stopped.
+	 * waited in the queue for a free slot, or for its requester's input, is asked
+	 * about again, with the same context plus `recheck: true`, just before its
+	 * handler starts or goes on. So is a task whose wait for input, or for a slot
+	 * after the answer, ended in an error, before its handler gets that error. A
+	 * task whose handler awaits a subtask through `request`'s `spawnOf` is asked
+	 * about when the subtask's result, failure or stop arrives, before `request`
+	 * hands it to the handler. A handler that stops waiting for a subtask by
+	 * itself goes on without that ask, which comes only when the subtask ends, and
+	 * not at all once the handler has finished. Subtasks that end while an ask is
+	 * outstanding share it. Give the same answer each time unless the owner has
+	 * changed their mind, and keep no one-shot side effects in the hook; a host
+	 * that records handled requests can tell a later ask by `recheck`. A task that
+	 * never waits is asked about once, and a handler that is already running is
+	 * not stopped.
 	 *
-	 * A `false` (or a throw) on a later ask ends the task the way it does at
-	 * intake: no reply, and the request goes to `onMessage`. Such a request may
-	 * already have had an `input-required` result sent for it. */
+	 * A `false` or a throw on a later ask ends the task with no reply, and the
+	 * request goes to `onMessage` (as a `false` does at intake; a throw at intake
+	 * is retried instead). Such a request may already have had an `input-required`
+	 * result sent for it. */
 	authorize?: AgxAuthorize | "accept-all";
 	logger?: AgxLogger;
 	/** Discovery metadata advertised on `start()`. */
@@ -662,7 +667,8 @@ export class AgxClient {
 			 * routes back to this same client could never be scheduled — the
 			 * parent holds a slot while it waits, and every spare slot fills
 			 * with parked parents under load. `authorize` is asked about the task
-			 * again before its handler goes on; see
+			 * again when the subtask's result, failure or stop arrives, before this
+			 * method hands it to the handler; see
 			 * {@link AgxClientOptions.authorize}. Ignored when no such task is
 			 * running (e.g. a spawn from outside any task handler). */
 			spawnOf?: { from: string; taskId: string };
