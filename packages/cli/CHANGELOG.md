@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A relay's NIP-42 AUTH challenge could end the whole Node process using `@nostr-agx/nostr` (`agx send`, `agx inbox`, `agx serve` and other hosts). With nostr-tools 2.25.0 to 2.25.2 it ended when the relay refused our AUTH reply, had not answered it when the connection closed, or sent an AUTH frame with no challenge. Later versions printed `automatic auth failed:` with a stack trace in those cases, and up to 2.26.0 a reply signed after the connection closed still ended the process. The `@nostr-agx/n8n-nodes-agx` nodes, built with 2.25.0, carry the same code and are fixed too. The AUTH reply is still signed and sent. A refused or unanswered AUTH reply is no longer printed; a relay that then refuses the event or the subscription is reported as before.
+
 ## 0.8.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.

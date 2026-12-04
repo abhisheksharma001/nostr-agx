@@ -164,10 +164,15 @@ class RelayRefusedError extends Error {
  * a closed socket is an unhandled rejection until 2.26.1.
  *
  * `auth` is wrapped so the library's call gets a promise that cannot reject, and
- * a reply signed after the connection closed is not handed back. The result does
- * not depend on the library version: the process is not ended and nothing is
- * printed. Nothing here reads the outcome; whether the relay accepted us is
- * learned from how it answers the REQ or the EVENT, as before.
+ * a reply signed after the connection closed is not handed back. So from 2.25.0
+ * to 2.26.1 a refused or unanswered AUTH reply, or a close while we wait for the
+ * relay's answer, neither ends the process nor prints anything. Two cases are
+ * left. Before 2.26.1 the library sends the reply one microtask after the check
+ * below, without awaiting it, so a close() landing exactly there is still
+ * unhandled. On 2.25.0 to 2.25.2 a signer that throws or returns an invalid
+ * event is printed by the library as "subscribe auth function failed:". Nothing
+ * here reads the outcome; whether the relay accepted us is learned from how it
+ * answers the REQ or the EVENT, as before.
  */
 function answerAuthChallenges(relay: Relay, signer: AgxSigner): void {
 	// Verified before it is sent: a remote signer's answer is not trusted
@@ -180,10 +185,10 @@ function answerAuthChallenges(relay: Relay, signer: AgxSigner): void {
 		if (!relay.connected) {
 			// A remote signer can take longer than the relay takes to answer the
 			// event, by which time withRelay has closed the connection. Handed
-			// back, the reply would be sent on a socket that is gone, and
-			// nostr-tools does not handle that failed send either. It has nowhere
-			// to go, so it is never handed back. Throwing instead would make the
-			// library print the error and its stack.
+			// back, the reply would be sent on a socket that is gone, and before
+			// 2.26.1 nostr-tools does not handle that failed send. It has nowhere
+			// to go, so it is never handed back. Throwing instead would print
+			// "subscribe auth function failed:" on 2.25.0 to 2.25.2.
 			return new Promise<never>(() => {});
 		}
 		return signed;

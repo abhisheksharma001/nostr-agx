@@ -23,8 +23,9 @@ import { configureWebSocket } from "./ws";
 // lockfile pins (and 2.24.3, the oldest looked at). From 2.25.3 the client
 // prints "automatic auth failed:" with a stack trace instead of re-throwing, and
 // 2.26.1 also catches a reply sent on a closed socket. Both are covered here:
-// every test asserts that nothing reached `console.warn` or `console.error`, so
-// the tests still mean something after the library is bumped.
+// every test but the bad-signature one asserts that nothing reached
+// `console.warn` or `console.error`, so the tests still mean something after the
+// library is bumped.
 
 beforeAll(() => {
 	configureWebSocket(WebSocket);
