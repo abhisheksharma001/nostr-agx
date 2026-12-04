@@ -1325,3 +1325,150 @@ describe("AgxClient asks authorize again when a task goes on after a subtask", (
 		await client.stop();
 	});
 });
+
+// The answer has arrived and the task is waiting to get a slot back. That wait
+// can break (the client stops, or the queue is full), and the handler then gets
+// an error it may carry on from.
+
+const STOPPED = "AGX client stopped while waiting for a task slot";
+const QUEUE_FULL = "AGX task queue is full";
+
+/** Bob serves "work": the task "ask" asks X for input, every other task holds
+ * its slot until `holding` opens. Returns once "ask" has its answer and is
+ * waiting for the slot that "other" took. */
+async function answeredTaskWaitingForSlot(
+	options: { catches?: boolean; fillQueue?: boolean } = {},
+) {
+	const peer = wire();
+	const allowed = new Set([X, Z]);
+	const authorize = vi.fn(async ({ from }: { from: string; recheck?: boolean }) => allowed.has(from));
+	const onMessage = vi.fn();
+	const client = new AgxClient({ transport: peer.transport, authorize, onMessage });
+	const holding = gate();
+	const ran: string[] = [];
+	const seen: string[] = [];
+	client.handle("work", async (task, ctx) => {
+		ran.push(task.taskId);
+		if (task.taskId === "ask") {
+			try {
+				seen.push(`got ${await ctx.requestInput({ prompt: "Proceed?" })}`);
+			} catch (error) {
+				seen.push((error as Error).message);
+				if (!options.catches) throw error;
+			}
+			return "finished";
+		}
+		await holding.opened;
+		return "ok";
+	});
+	await client.start({ pollIntervalMs: 0, advertise: false });
+
+	const original = request(X, "ask", true);
+	await peer.deliver(original);
+	const inputRequestId = peer.inputRequestId(X, "ask");
+	const others = [peer.deliver(request(Z, "other"))];
+	await until(() => ran.includes("other"), "another task to take the slot");
+	if (options.fillQueue) {
+		// 100 is the most runs the client queues. Their deliveries fail when the
+		// client stops with them still queued.
+		for (let i = 0; i < 100; i++) {
+			others.push(peer.deliver(request(Z, `filler-${i}`)).catch(() => undefined));
+		}
+		await until(() => authorize.mock.calls.length === 102, "the queue to fill");
+		await pause();
+	}
+	const deliverAnswer = () =>
+		peer.deliver(message(X, { t: "input", taskId: "ask", inputRequestId, input: "yes" }));
+	/** Lets everything else finish. */
+	const finish = async () => {
+		holding.open();
+		await Promise.all(others);
+		await client.tasksSettled();
+		await client.stop();
+	};
+	const recheckedX = () =>
+		authorize.mock.calls.filter(([ctx]) => ctx.from === X && ctx.recheck).length;
+
+	return { peer, allowed, onMessage, client, original, seen, deliverAnswer, finish, recheckedX };
+}
+
+describe("AgxClient asks authorize again when the wait for a slot breaks after an answer", () => {
+	it("sends nothing when the client stops, even if the handler catches the error, and the peer is no longer allowed", async () => {
+		const { peer, allowed, onMessage, client, original, seen, deliverAnswer, finish, recheckedX } =
+			await answeredTaskWaitingForSlot({ catches: true });
+		await deliverAnswer();
+		await pause(30);
+		allowed.delete(X);
+		await client.stop();
+		await finish();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required"]);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(onMessage).toHaveBeenCalledWith(original);
+		expect(recheckedX()).toBe(1);
+	});
+
+	it("sends no failed result when the client stops and the peer is no longer allowed", async () => {
+		const { peer, allowed, client, seen, deliverAnswer, finish } = await answeredTaskWaitingForSlot();
+		await deliverAnswer();
+		await pause(30);
+		allowed.delete(X);
+		await client.stop();
+		await finish();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required"]);
+	});
+
+	it("still reports the stop to a peer that is still allowed", async () => {
+		const { peer, onMessage, client, seen, deliverAnswer, finish } = await answeredTaskWaitingForSlot();
+		await deliverAnswer();
+		await pause(30);
+		await client.stop();
+		await finish();
+
+		expect(seen).toEqual([STOPPED]);
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required", "ask:failed"]);
+		expect(onMessage).not.toHaveBeenCalled();
+	});
+
+	it("does not ask again about a task the requester canceled before the client stopped", async () => {
+		const { peer, onMessage, client, deliverAnswer, finish, recheckedX } =
+			await answeredTaskWaitingForSlot();
+		await deliverAnswer();
+		await pause(30);
+		await peer.deliver(message(X, { t: "cancel", taskId: "ask" }));
+		await client.stop();
+		await finish();
+
+		expect(recheckedX()).toBe(0);
+		expect(onMessage).not.toHaveBeenCalled();
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required"]);
+	});
+
+	it("sends nothing when the queue is full and the peer is no longer allowed", async () => {
+		const { peer, allowed, onMessage, seen, deliverAnswer, finish } = await answeredTaskWaitingForSlot({
+			catches: true,
+			fillQueue: true,
+		});
+		allowed.delete(X);
+		await deliverAnswer();
+		await until(() => seen.length === 1, "the handler to get the error");
+		await finish();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required"]);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("still reports a full queue to a peer that is still allowed", async () => {
+		const { peer, seen, deliverAnswer, finish } = await answeredTaskWaitingForSlot({ fillQueue: true });
+		await deliverAnswer();
+		await until(() => seen.length === 1, "the handler to get the error");
+		await finish();
+
+		expect(seen).toEqual([QUEUE_FULL]);
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required", "ask:failed"]);
+	});
+});
