@@ -1472,7 +1472,7 @@ describe("AgxClient asks authorize again when the wait for a slot breaks after a
 	});
 });
 
-// Every wait a task can be in, and every way each one ends. Each row runs twice:
+// The waits a task can be in, and ways each one can end. Each row runs twice:
 // with the peer still allowed, and with the peer removed while the task waits.
 
 type Scene = Awaited<ReturnType<typeof waitingTask>>;

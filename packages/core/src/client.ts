@@ -144,17 +144,17 @@ export interface AgxClientOptions {
 	 * waited in the queue for a free slot, or for its requester's input, is asked
 	 * about again, with the same context plus `recheck: true`, just before its
 	 * handler starts or goes on. So is a task whose wait for input, or for a slot
-	 * after the answer, ended in an error, before its handler gets that error. A
-	 * task whose handler awaits a subtask through `request`'s `spawnOf` is asked
-	 * about when the subtask's result, failure or stop arrives, before `request`
-	 * hands it to the handler. A handler that stops waiting for a subtask by
-	 * itself goes on without that ask, which comes only when the subtask ends, and
-	 * not at all once the handler has finished. Subtasks that end while an ask is
-	 * outstanding share it. Give the same answer each time unless the owner has
-	 * changed their mind, and keep no one-shot side effects in the hook; a host
-	 * that records handled requests can tell a later ask by `recheck`. A task that
-	 * never waits is asked about once, and a handler that is already running is
-	 * not stopped.
+	 * after the answer, ended in an error, before its handler gets that error,
+	 * unless its requester had canceled it. A task whose handler awaits a subtask
+	 * through `request`'s `spawnOf` is asked about when the subtask's result,
+	 * failure or stop arrives, before `request` hands it to the handler. A handler
+	 * that stops waiting for a subtask by itself goes on without that ask, which
+	 * comes only when the subtask ends, and not at all once the handler has
+	 * finished. Subtasks that end while an ask is outstanding share it. Give the
+	 * same answer each time unless the owner has changed their mind, and keep no
+	 * one-shot side effects in the hook; a host that records handled requests can
+	 * tell a later ask by `recheck`. A task that never waits is asked about once,
+	 * and a handler that is already running is not stopped.
 	 *
 	 * A `false` or a throw on a later ask ends the task with no reply, and the
 	 * request goes to `onMessage` (as a `false` does at intake; a throw at intake
