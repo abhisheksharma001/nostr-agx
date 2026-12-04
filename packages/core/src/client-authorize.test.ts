@@ -976,3 +976,352 @@ describe("AgxClient tells authorize when it is asking again", () => {
 		await client.stop();
 	});
 });
+
+// The third place a task waits: its handler awaits a subtask (`request` with
+// `spawnOf`), holding no slot until the subtask answers.
+
+const TURNED_DOWN = "AGX task was turned down: authorize no longer allows it";
+
+/** Bob serves "work" for X by waiting on a subtask at Z. `ask` runs one subtask;
+ * `seen` records what each one gave back to the handler. */
+async function parentOnSubtask(
+	options: {
+		work?: (ask: () => Promise<unknown>, taskId: string) => Promise<unknown>;
+		maxConcurrentTasks?: number;
+		/** Holds every second ask until it resolves. */
+		holdRecheck?: Promise<void>;
+	} = {},
+) {
+	const peer = wire();
+	// The ids of the subtasks sent to Z, in the order they were sent.
+	const subtaskIds: string[] = [];
+	const publish = peer.transport.publishMessage.bind(peer.transport);
+	peer.transport.publishMessage = async (...args: Parameters<AgxTransport["publishMessage"]>) => {
+		const envelope = args[0] === Z ? parseTaskEnvelope(args[1].text) : null;
+		if (envelope?.t === "req") subtaskIds.push(envelope.taskId);
+		return publish(...args);
+	};
+	const allowed = new Set([X, Z]);
+	const authorize = vi.fn(async (ctx: { from: string; recheck?: boolean }) => {
+		if (ctx.recheck) await options.holdRecheck;
+		return allowed.has(ctx.from);
+	});
+	const onMessage = vi.fn();
+	const client = new AgxClient({
+		transport: peer.transport,
+		authorize,
+		onMessage,
+		maxConcurrentTasks: options.maxConcurrentTasks,
+	});
+	const seen: string[] = [];
+	const work = options.work ?? ((ask: () => Promise<unknown>) => ask());
+	client.handle("work", async (task) => {
+		const ask = async () => {
+			try {
+				const output = await client.request(Z, "inner", {}, {
+					spawnOf: { from: task.from, taskId: task.taskId },
+				});
+				seen.push(`got ${output}`);
+				return output;
+			} catch (error) {
+				seen.push((error as Error).message);
+				throw error;
+			}
+		};
+		return work(ask, task.taskId);
+	});
+	await client.start({ pollIntervalMs: 0, advertise: false });
+
+	/** Waits for the nth subtask (from 0) to be sent and returns its answer. */
+	const answer = async (n: number, result: { output: string } | { error: string }) => {
+		await until(() => subtaskIds.length > n, `subtask ${n}`);
+		const taskId = subtaskIds[n];
+		return message(
+			Z,
+			"output" in result
+				? { t: "res", taskId, status: "completed", output: result.output }
+				: { t: "res", taskId, status: "failed", error: result.error },
+		);
+	};
+	const waiting = (count = 1) => until(() => subtaskIds.length >= count, "the subtasks to be sent");
+
+	return { peer, allowed, authorize, onMessage, client, seen, answer, waiting };
+}
+
+describe("AgxClient asks authorize again when a task goes on after a subtask", () => {
+	it("does not hand a subtask's result to a task whose peer is no longer allowed", async () => {
+		const { peer, allowed, authorize, onMessage, client, seen, answer, waiting } =
+			await parentOnSubtask();
+		const original = request(X, "parent");
+		await peer.deliver(original);
+		await waiting();
+		allowed.delete(X);
+		await peer.deliver(await answer(0, { output: "sub done" }));
+		await client.tasksSettled();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(onMessage).toHaveBeenCalledWith(original);
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(authorize.mock.calls[1][0]).toStrictEqual({
+			from: X,
+			capability: "work",
+			eventId: original.eventId,
+			transportId: original.transportId,
+			recheck: true,
+		});
+		await client.stop();
+	});
+
+	it("turns the task down the same way when the subtask failed", async () => {
+		const { peer, allowed, onMessage, client, seen, answer, waiting } = await parentOnSubtask();
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		allowed.delete(X);
+		await peer.deliver(await answer(0, { error: "sub broke" }));
+		await client.tasksSettled();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		await client.stop();
+	});
+
+	it("sends no result when the handler catches the error, and does not ask again for its next subtask", async () => {
+		const { peer, allowed, authorize, onMessage, client, seen, answer, waiting } =
+			await parentOnSubtask({
+				work: async (ask) => {
+					await ask().catch(() => undefined);
+					await ask().catch(() => undefined);
+					return "finished anyway";
+				},
+			});
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		allowed.delete(X);
+		await peer.deliver(await answer(0, { output: "one" }));
+		await peer.deliver(await answer(1, { output: "two" }));
+		await client.tasksSettled();
+
+		expect(seen).toEqual([TURNED_DOWN, TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		await client.stop();
+	});
+
+	it("asks again for each subtask in turn, so a yes to one does not cover the next", async () => {
+		const { peer, allowed, authorize, client, seen, answer, waiting } = await parentOnSubtask({
+			work: async (ask) => {
+				await ask();
+				await ask();
+				return "finished";
+			},
+		});
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		await peer.deliver(await answer(0, { output: "one" }));
+		await waiting(2);
+		allowed.delete(X);
+		await peer.deliver(await answer(1, { output: "two" }));
+		await client.tasksSettled();
+
+		expect(seen).toEqual(["got one", TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		expect(authorize).toHaveBeenCalledTimes(3);
+		await client.stop();
+	});
+
+	it("asks once, and tells onMessage once, when two subtasks answer together", async () => {
+		const answering = gate();
+		const { peer, allowed, authorize, onMessage, client, seen, answer, waiting } =
+			await parentOnSubtask({
+				work: async (ask) => {
+					await Promise.allSettled([ask(), ask()]);
+					return "finished";
+				},
+				maxConcurrentTasks: 2,
+				holdRecheck: answering.opened,
+			});
+		await peer.deliver(request(X, "parent"));
+		await waiting(2);
+		allowed.delete(X);
+		await peer.deliver(await answer(0, { output: "one" }));
+		await peer.deliver(await answer(1, { output: "two" }));
+		await pause(30);
+		answering.open();
+		await client.tasksSettled();
+
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(seen).toEqual([TURNED_DOWN, TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		await client.stop();
+	});
+
+	it("gives the slot back and frees the task id when it turns the task down", async () => {
+		const { peer, allowed, client, answer, waiting } = await parentOnSubtask({
+			work: async (ask, taskId) => (taskId === "parent" ? ask() : "ok"),
+		});
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		allowed.delete(X);
+		await peer.deliver(await answer(0, { output: "sub done" }));
+		await client.tasksSettled();
+
+		await peer.deliver(request(Z, "later"));
+		await client.tasksSettled();
+		expect(peer.resultsTo(Z)).toEqual(["later:completed"]);
+
+		allowed.add(X);
+		await peer.deliver(request(X, "parent"));
+		await waiting(2);
+		await peer.deliver(await answer(1, { output: "again" }));
+		await client.tasksSettled();
+		expect(peer.resultsTo(X)).toEqual(["parent:completed"]);
+		await client.stop();
+	});
+
+	it("asks only once the task has its slot back", async () => {
+		const holding = gate();
+		const ran: string[] = [];
+		const { peer, allowed, authorize, client, seen, answer, waiting } = await parentOnSubtask({
+			work: async (ask, taskId) => {
+				ran.push(taskId);
+				if (taskId === "parent") return ask();
+				await holding.opened;
+				return "ok";
+			},
+		});
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		const other = peer.deliver(request(Z, "other"));
+		await until(() => ran.includes("other"), "another task to take the slot");
+		await peer.deliver(await answer(0, { output: "sub done" }));
+		await pause(30);
+		// Still queued for the slot: not asked yet, so a later "no" counts.
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(seen).toEqual([]);
+		allowed.delete(X);
+		holding.open();
+		await other;
+		await client.tasksSettled();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		await client.stop();
+	});
+
+	it("sends nothing when the client stops during the subtask wait and the peer is no longer allowed", async () => {
+		const { peer, allowed, onMessage, client, seen, waiting } = await parentOnSubtask();
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		allowed.delete(X);
+		await client.stop();
+		await client.tasksSettled();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("sends nothing when the client stops while the task waits for its slot back", async () => {
+		const holding = gate();
+		const ran: string[] = [];
+		const { peer, allowed, client, seen, answer, waiting } = await parentOnSubtask({
+			work: async (ask, taskId) => {
+				ran.push(taskId);
+				if (taskId === "parent") return ask();
+				await holding.opened;
+				return "ok";
+			},
+		});
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		const other = peer.deliver(request(Z, "other"));
+		await until(() => ran.includes("other"), "another task to take the slot");
+		await peer.deliver(await answer(0, { output: "sub done" }));
+		await pause(30);
+		allowed.delete(X);
+		await client.stop();
+		holding.open();
+		await other;
+		await client.tasksSettled();
+
+		expect(seen).toEqual([TURNED_DOWN]);
+		expect(peer.resultsTo(X)).toEqual([]);
+	});
+
+	it("hands the subtask's result to a task whose peer is still allowed", async () => {
+		const { peer, authorize, onMessage, client, seen, answer, waiting } = await parentOnSubtask();
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		await peer.deliver(await answer(0, { output: "sub done" }));
+		await client.tasksSettled();
+
+		expect(seen).toEqual(["got sub done"]);
+		expect(peer.resultsTo(X)).toEqual(["parent:completed"]);
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(onMessage).not.toHaveBeenCalled();
+		await client.stop();
+	});
+
+	it("hands a subtask's failure to a task whose peer is still allowed", async () => {
+		const { peer, client, seen, answer, waiting } = await parentOnSubtask();
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		await peer.deliver(await answer(0, { error: "sub broke" }));
+		await client.tasksSettled();
+
+		expect(seen).toEqual(["sub broke"]);
+		expect(peer.resultsTo(X)).toEqual(["parent:failed"]);
+		await client.stop();
+	});
+
+	it("still reports a stop to a peer that is still allowed", async () => {
+		const { peer, client, seen, waiting } = await parentOnSubtask();
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		await client.stop();
+		await client.tasksSettled();
+
+		expect(seen).toEqual(["AGX client stopped while waiting for a task slot"]);
+		expect(peer.resultsTo(X)).toEqual(["parent:failed"]);
+	});
+
+	it("does not ask again, or tell onMessage, about a task the requester canceled", async () => {
+		const { peer, authorize, onMessage, client, answer, waiting } = await parentOnSubtask();
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		await peer.deliver(message(X, { t: "cancel", taskId: "parent" }));
+		await peer.deliver(await answer(0, { output: "sub done" }));
+		await client.tasksSettled();
+
+		expect(authorize).toHaveBeenCalledTimes(1);
+		expect(onMessage).not.toHaveBeenCalled();
+		expect(peer.resultsTo(X)).toEqual([]);
+		await client.stop();
+	});
+
+	it("does not ask about a task whose handler already finished", async () => {
+		const { peer, allowed, authorize, onMessage, client, answer, waiting } = await parentOnSubtask({
+			work: async (ask) => {
+				ask().catch(() => undefined);
+				await pause(30);
+				return "left the subtask behind";
+			},
+		});
+		await peer.deliver(request(X, "parent"));
+		await waiting();
+		await client.tasksSettled();
+		allowed.delete(X);
+		await peer.deliver(await answer(0, { output: "too late" }));
+		await pause(30);
+
+		expect(peer.resultsTo(X)).toEqual(["parent:completed"]);
+		expect(authorize).toHaveBeenCalledTimes(1);
+		expect(onMessage).not.toHaveBeenCalled();
+		await client.stop();
+	});
+});
