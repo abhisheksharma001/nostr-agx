@@ -1854,3 +1854,34 @@ describe.each(ENDINGS)("AgxClient, $wait wait ended by $ends", (row) => {
 		}
 	});
 });
+
+describe("AgxClient takes only a yes as a yes when it asks again", () => {
+	it("counts no answer at all (undefined) as a no", async () => {
+		const peer = wire();
+		// A hook with a path that returns nothing.
+		const authorize = vi.fn(async (ctx: { recheck?: boolean }) =>
+			(ctx.recheck ? undefined : true) as boolean,
+		);
+		const onMessage = vi.fn();
+		const client = new AgxClient({ transport: peer.transport, authorize, onMessage });
+		const continued: unknown[] = [];
+		client.handle("work", async (_task, ctx) => {
+			continued.push(await ctx.requestInput({ prompt: "Proceed?" }));
+			return "finished";
+		});
+		await client.start({ pollIntervalMs: 0, advertise: false });
+
+		const original = request(X, "ask", true);
+		await peer.deliver(original);
+		const inputRequestId = peer.inputRequestId(X, "ask");
+		await peer.deliver(message(X, { t: "input", taskId: "ask", inputRequestId, input: "yes" }));
+		await client.tasksSettled();
+
+		expect(authorize).toHaveBeenCalledTimes(2);
+		expect(continued).toEqual([]);
+		expect(peer.resultsTo(X)).toEqual(["ask:input-required"]);
+		expect(onMessage).toHaveBeenCalledTimes(1);
+		expect(onMessage).toHaveBeenCalledWith(original);
+		await client.stop();
+	});
+});
