@@ -2222,7 +2222,18 @@ export class AgxClient {
 							}
 							throw error;
 						}
-						await acquireSlot();
+						try {
+							await acquireSlot();
+						} catch (error) {
+							// The wait for a slot broke (the client is stopping, or the queue
+							// is full), and the handler is about to get an error it may carry on
+							// from. Not asked again when the requester canceled.
+							if (!active?.canceled && !(await this.stillAuthorized(msg, env))) {
+								if (active) active.canceled = true;
+								throw new AgxTaskCanceled(TURNED_DOWN_ERROR);
+							}
+							throw error;
+						}
 						if (!(await this.stillAuthorized(msg, env))) {
 							// Ends like a cancel: even a handler that catches this error gets
 							// no result sent for it, and cannot ask for input again.
