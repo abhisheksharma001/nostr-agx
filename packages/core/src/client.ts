@@ -141,16 +141,18 @@ export interface AgxClientOptions {
 	 * accept every peer deliberately.
 	 *
 	 * The hook can be asked about the same request more than once. A task that
-	 * waited (in the queue for a free slot, or for its requester's input) is asked
-	 * about again, with the same context plus `recheck: true`, just before its
-	 * handler starts or goes on; and so is a task whose wait for input ended
-	 * without an answer, before its handler gets the error. Give the same answer
-	 * each time unless the owner has changed their mind, and keep no one-shot side
-	 * effects in the hook; a host that records handled requests can tell a second
-	 * ask by `recheck`. A task that starts at once is asked about once, and a
-	 * handler that is already running is not stopped.
+	 * waited (in the queue for a free slot, for its requester's input, or for a
+	 * subtask its handler awaited through `request`'s `spawnOf`) is asked about
+	 * again, with the same context plus `recheck: true`, just before its handler
+	 * starts or goes on. So is a task whose wait for input ended without an
+	 * answer, or whose subtask failed or was cut off by a stop, before its handler
+	 * gets the error. Subtasks that end while an ask is outstanding share it. Give
+	 * the same answer each time unless the owner has changed their mind, and keep
+	 * no one-shot side effects in the hook; a host that records handled requests
+	 * can tell a later ask by `recheck`. A task that never waits is asked about
+	 * once, and a handler that is already running is not stopped.
 	 *
-	 * A `false` (or a throw) on the second ask ends the task the way it does at
+	 * A `false` (or a throw) on a later ask ends the task the way it does at
 	 * intake: no reply, and the request goes to `onMessage`. Such a request may
 	 * already have had an `input-required` result sent for it. */
 	authorize?: AgxAuthorize | "accept-all";
@@ -253,7 +255,7 @@ const MAX_REMEMBERED_REQUESTS = 1024;
 const INPUT_UNSUPPORTED_ERROR =
 	"AGX task requires input; this request does not support interactive input";
 const INPUT_CANCELLED_ERROR = "AGX task was canceled by its requester";
-const INPUT_TURNED_DOWN_ERROR =
+const TURNED_DOWN_ERROR =
 	"AGX task was turned down: authorize no longer allows it";
 const STREAM_HANDLE_UPDATE = Symbol("stream update");
 const STREAM_HANDLE_ERROR = Symbol("stream error");
@@ -659,7 +661,9 @@ export class AgxClient {
 			 * must not count against `maxConcurrentTasks`, or a subtask that
 			 * routes back to this same client could never be scheduled — the
 			 * parent holds a slot while it waits, and every spare slot fills
-			 * with parked parents under load. Ignored when no such task is
+			 * with parked parents under load. `authorize` is asked about the task
+			 * again before its handler goes on; see
+			 * {@link AgxClientOptions.authorize}. Ignored when no such task is
 			 * running (e.g. a spawn from outside any task handler). */
 			spawnOf?: { from: string; taskId: string };
 		},
@@ -700,6 +704,8 @@ export class AgxClient {
 					// runs inside the concurrency limit. A stop that breaks this
 					// mid-task wait rejects here — the handler fails and its
 					// requester gets a `failed` result, never a silent timeout.
+					// `acquire` also asks `authorize` again: a "no" rejects here
+					// instead, and nothing is sent for the task.
 					await slot.acquire();
 				}
 			}
@@ -2061,7 +2067,33 @@ export class AgxClient {
 			this.normalizeId(msg.from),
 			env.taskId,
 		);
-		this.taskSlots.set(slotKey, { release: releaseSlot, acquire: acquireSlot });
+		// The ask outstanding for this task's waits on subtasks. Waits that end
+		// together share it, and a "no" is kept so that none of them goes on.
+		let subtaskAsk: Promise<boolean> | undefined;
+		const recheckAfterSubtask = async () => {
+			// Not asked once the handler has finished, or when the requester canceled.
+			if (reportsClosed || (!subtaskAsk && active?.canceled)) return;
+			subtaskAsk ??= this.stillAuthorized(msg, env).then((allowed) => {
+				if (allowed) subtaskAsk = undefined;
+				return allowed;
+			});
+			if (!(await subtaskAsk)) {
+				if (active) active.canceled = true;
+				throw new AgxTaskCanceled(TURNED_DOWN_ERROR);
+			}
+		};
+		this.taskSlots.set(slotKey, {
+			release: releaseSlot,
+			// A stop can leave the task without its slot. The handler still gets an
+			// error it may carry on from, so it is asked about either way.
+			acquire: async () => {
+				try {
+					await acquireSlot();
+				} finally {
+					await recheckAfterSubtask();
+				}
+			},
+		});
 		try {
 			// A task that waited for its turn is asked about again before it runs: the
 			// owner may have changed their mind since intake. One that started at
@@ -2186,7 +2218,7 @@ export class AgxClient {
 								!(await this.stillAuthorized(msg, env))
 							) {
 								if (active) active.canceled = true;
-								throw new AgxTaskCanceled(INPUT_TURNED_DOWN_ERROR);
+								throw new AgxTaskCanceled(TURNED_DOWN_ERROR);
 							}
 							throw error;
 						}
@@ -2195,7 +2227,7 @@ export class AgxClient {
 							// Ends like a cancel: even a handler that catches this error gets
 							// no result sent for it, and cannot ask for input again.
 							if (active) active.canceled = true;
-							throw new AgxTaskCanceled(INPUT_TURNED_DOWN_ERROR);
+							throw new AgxTaskCanceled(TURNED_DOWN_ERROR);
 						}
 						if (active?.canceled) {
 							throw new AgxTaskCanceled();
