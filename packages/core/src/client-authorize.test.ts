@@ -1369,10 +1369,9 @@ async function answeredTaskWaitingForSlot(
 	const others = [peer.deliver(request(Z, "other"))];
 	await until(() => ran.includes("other"), "another task to take the slot");
 	if (options.fillQueue) {
-		// 100 is the most runs the client queues. Their deliveries fail when the
-		// client stops with them still queued.
+		// 100 is the most runs the client queues.
 		for (let i = 0; i < 100; i++) {
-			others.push(peer.deliver(request(Z, `filler-${i}`)).catch(() => undefined));
+			others.push(peer.deliver(request(Z, `filler-${i}`)));
 		}
 		await until(() => authorize.mock.calls.length === 102, "the queue to fill");
 		await pause();
@@ -1470,5 +1469,388 @@ describe("AgxClient asks authorize again when the wait for a slot breaks after a
 
 		expect(seen).toEqual([QUEUE_FULL]);
 		expect(peer.resultsTo(X)).toEqual(["ask:input-required", "ask:failed"]);
+	});
+});
+
+// Every wait a task can be in, and every way each one ends. Each row runs twice:
+// with the peer still allowed, and with the peer removed while the task waits.
+
+type Scene = Awaited<ReturnType<typeof waitingTask>>;
+
+interface Ending {
+	wait: "queue" | "input" | "subtask";
+	ends: string;
+	/** Another task takes the slot the waiting task gave up. */
+	slotTaken?: boolean;
+	/** As many runs as the client queues are already waiting. */
+	queueFull?: boolean;
+	/** The input requirement cannot be sent. */
+	unsendable?: boolean;
+	/** Time limit of the input wait, or of the subtask. */
+	timeoutMs?: number;
+	/** Ends the wait. */
+	end: (scene: Scene) => unknown;
+	/** The statuses a peer still allowed is sent for the task. */
+	allowedGets: string[];
+	/** The statuses a removed peer is sent for it. */
+	removedGets: string[];
+	/** Times authorize is asked again; left out where the row does not pin it. */
+	asked?: 0 | 1;
+}
+
+/** Bob serves "work": the task "task" from X goes into the row's wait, and the
+ * peer is removed there if `removed`. A removed peer's handler carries on after
+ * an error, the case most likely to send something. */
+async function waitingTask(row: Ending, removed: boolean) {
+	const peer = wire();
+	const allowed = new Set([X, Z]);
+	const subtaskIds: string[] = [];
+	const publish = peer.transport.publishMessage.bind(peer.transport);
+	peer.transport.publishMessage = async (...args: Parameters<AgxTransport["publishMessage"]>) => {
+		const envelope = parseTaskEnvelope(args[1].text);
+		if (args[0] === Z && envelope?.t === "req") subtaskIds.push(envelope.taskId);
+		if (row.unsendable && envelope?.t === "res" && envelope.status === "input-required") {
+			if (removed) allowed.delete(X);
+			return { ok: false, eventId: "", contextId: "context" };
+		}
+		return publish(...args);
+	};
+	const authorize = vi.fn(async ({ from }: { from: string; recheck?: boolean }) => allowed.has(from));
+	const onMessage = vi.fn();
+	const client = new AgxClient({
+		transport: peer.transport,
+		authorize,
+		onMessage,
+		maxInputTimeoutMs: row.wait === "input" ? row.timeoutMs : undefined,
+	});
+	const holding = gate();
+	const ran: string[] = [];
+	let over = false;
+	client.handle("work", async (task, ctx) => {
+		ran.push(task.taskId);
+		if (task.taskId === "blocker") await holding.opened;
+		if (task.taskId !== "task") return "ok";
+		try {
+			if (row.wait === "input") await ctx.requestInput({ prompt: "Proceed?" });
+			if (row.wait === "subtask") {
+				await client.request(Z, "inner", {}, {
+					spawnOf: { from: task.from, taskId: task.taskId },
+					timeoutMs: row.timeoutMs,
+				});
+			}
+		} catch (error) {
+			if (!removed) throw error;
+		} finally {
+			over = true;
+		}
+		return "finished";
+	});
+	await client.start({ pollIntervalMs: 0, advertise: false });
+
+	const others: Promise<void>[] = [];
+	const takeSlot = async () => {
+		others.push(peer.deliver(request(Z, "blocker")));
+		await until(() => ran.includes("blocker"), "another task to take the slot");
+	};
+	if (row.wait === "queue") {
+		await takeSlot();
+		others.push(peer.deliver(request(X, "task")));
+		await until(() => authorize.mock.calls.length === 2, "the queued request to be authorized");
+	} else {
+		await peer.deliver(request(X, "task", row.wait === "input"));
+		if (row.slotTaken || row.queueFull) await takeSlot();
+	}
+	if (row.queueFull) {
+		const before = authorize.mock.calls.length;
+		for (let i = 0; i < 100; i++) {
+			others.push(peer.deliver(request(Z, `filler-${i}`)));
+		}
+		await until(() => authorize.mock.calls.length === before + 100, "the queue to fill");
+		await pause();
+	}
+	if (removed) allowed.delete(X);
+
+	return {
+		peer,
+		client,
+		onMessage,
+		freeSlot: holding.open,
+		stop: () => client.stop(),
+		cancel: () => peer.deliver(message(X, { t: "cancel", taskId: "task" })),
+		answerInput: () => {
+			const inputRequestId = peer.inputRequestId(X, "task");
+			return peer.deliver(message(X, { t: "input", taskId: "task", inputRequestId, input: "yes" }));
+		},
+		answerSubtask: (status: "completed" | "failed") =>
+			peer.deliver(
+				message(
+					Z,
+					status === "completed"
+						? { t: "res", taskId: subtaskIds[0], status, output: "sub done" }
+						: { t: "res", taskId: subtaskIds[0], status, error: "sub broke" },
+				),
+			),
+		/** Waits for the task's handler to finish, then lets everything else. */
+		async finish() {
+			if (row.wait !== "queue") await until(() => over, "the handler to finish");
+			holding.open();
+			await Promise.all(others);
+			await client.tasksSettled();
+			await client.stop();
+		},
+		recheckedX: () =>
+			authorize.mock.calls.filter(([ctx]) => ctx.from === X && ctx.recheck).length,
+	};
+}
+
+/** Lets the task get as far as waiting for its slot. */
+const settle = () => pause(30);
+
+const INPUT_ASKED = ["input-required"];
+
+const ENDINGS: Ending[] = [
+	{
+		wait: "queue",
+		ends: "a slot comes free",
+		end: (s) => s.freeSlot(),
+		allowedGets: ["completed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "queue",
+		ends: "the client stops",
+		end: (s) => s.stop(),
+		allowedGets: [],
+		removedGets: [],
+		asked: 0,
+	},
+	{
+		wait: "queue",
+		ends: "the requester cancels",
+		end: async (s) => {
+			await s.cancel();
+			s.freeSlot();
+		},
+		allowedGets: [],
+		removedGets: [],
+		asked: 0,
+	},
+	{
+		wait: "input",
+		ends: "an answer, with a slot free",
+		end: (s) => s.answerInput(),
+		allowedGets: [...INPUT_ASKED, "completed"],
+		removedGets: INPUT_ASKED,
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "an answer, then a slot after a wait",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerInput();
+			await settle();
+			s.freeSlot();
+		},
+		allowedGets: [...INPUT_ASKED, "completed"],
+		removedGets: INPUT_ASKED,
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "an answer, then a stop while it waits for a slot",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerInput();
+			await settle();
+			await s.stop();
+		},
+		allowedGets: [...INPUT_ASKED, "failed"],
+		removedGets: INPUT_ASKED,
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "an answer, with the queue full",
+		queueFull: true,
+		end: (s) => s.answerInput(),
+		allowedGets: [...INPUT_ASKED, "failed"],
+		removedGets: INPUT_ASKED,
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "an answer, then a cancel and a stop while it waits for a slot",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerInput();
+			await settle();
+			await s.cancel();
+			await s.stop();
+		},
+		allowedGets: INPUT_ASKED,
+		removedGets: INPUT_ASKED,
+		asked: 0,
+	},
+	{
+		// Whether authorize is asked here is not pinned: only that nothing is sent.
+		wait: "input",
+		ends: "an answer, then a cancel while it waits for a slot",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerInput();
+			await settle();
+			await s.cancel();
+			s.freeSlot();
+		},
+		allowedGets: INPUT_ASKED,
+		removedGets: INPUT_ASKED,
+	},
+	{
+		wait: "input",
+		ends: "the time running out",
+		timeoutMs: 100,
+		end: () => undefined,
+		allowedGets: [...INPUT_ASKED, "failed"],
+		removedGets: INPUT_ASKED,
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "the requirement not being sent",
+		unsendable: true,
+		end: () => undefined,
+		allowedGets: ["failed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "the client stopping",
+		end: (s) => s.stop(),
+		allowedGets: [...INPUT_ASKED, "failed"],
+		removedGets: INPUT_ASKED,
+		asked: 1,
+	},
+	{
+		wait: "input",
+		ends: "the requester canceling",
+		end: (s) => s.cancel(),
+		allowedGets: INPUT_ASKED,
+		removedGets: INPUT_ASKED,
+		asked: 0,
+	},
+	{
+		wait: "subtask",
+		ends: "a result, with a slot free",
+		end: (s) => s.answerSubtask("completed"),
+		allowedGets: ["completed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "a result, then a slot after a wait",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerSubtask("completed");
+			await settle();
+			s.freeSlot();
+		},
+		allowedGets: ["completed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "a result, then a stop while it waits for a slot",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerSubtask("completed");
+			await settle();
+			await s.stop();
+		},
+		allowedGets: ["failed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "a result, with the queue full",
+		queueFull: true,
+		end: (s) => s.answerSubtask("completed"),
+		allowedGets: ["failed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "a failure",
+		end: (s) => s.answerSubtask("failed"),
+		allowedGets: ["failed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "the time running out",
+		timeoutMs: 100,
+		end: () => undefined,
+		allowedGets: ["failed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "the client stopping",
+		end: (s) => s.stop(),
+		allowedGets: ["failed"],
+		removedGets: [],
+		asked: 1,
+	},
+	{
+		wait: "subtask",
+		ends: "a cancel, then a result",
+		end: async (s) => {
+			await s.cancel();
+			await s.answerSubtask("completed");
+		},
+		allowedGets: [],
+		removedGets: [],
+		asked: 0,
+	},
+	{
+		wait: "subtask",
+		ends: "a result, then a cancel while it waits for a slot",
+		slotTaken: true,
+		end: async (s) => {
+			await s.answerSubtask("completed");
+			await settle();
+			await s.cancel();
+			s.freeSlot();
+		},
+		allowedGets: [],
+		removedGets: [],
+		asked: 0,
+	},
+];
+
+describe.each(ENDINGS)("AgxClient, $wait wait ended by $ends", (row) => {
+	it.each([
+		{ peerIs: "still allowed", removed: false },
+		{ peerIs: "removed", removed: true },
+	])("sends a peer that is $peerIs what it should", async ({ removed }) => {
+		const scene = await waitingTask(row, removed);
+		await row.end(scene);
+		await scene.finish();
+
+		const gets = removed ? row.removedGets : row.allowedGets;
+		expect(scene.peer.resultsTo(X)).toEqual(gets.map((status) => `task:${status}`));
+		if (!removed) expect(scene.onMessage).not.toHaveBeenCalled();
+		if (row.asked !== undefined) {
+			expect(scene.recheckedX()).toBe(row.asked);
+			expect(scene.onMessage).toHaveBeenCalledTimes(removed ? row.asked : 0);
+		}
 	});
 });
