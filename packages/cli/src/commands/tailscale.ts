@@ -254,7 +254,9 @@ async function enableViaEllaworx(
 	profileName: string,
 	options: TailscaleEnableOptions,
 ): Promise<void> {
-	const profile = getProfile(profileName);
+	// A config.json that cannot be read stops the command here, before anything
+	// is minted. The copy that is changed is read later, under the lock.
+	getProfile(profileName);
 	const entry = getCredential(profileName);
 	if (!entry) {
 		throw authError(
@@ -286,33 +288,37 @@ async function enableViaEllaworx(
 		hostLabel: hostname(),
 	});
 
-	const next = updateProfile(profileName, {
-		tailscale: {
-			...profile.tailscale,
-			enabled: true,
-			authMode: "oauth",
-			hostname:
-				options.hostname === undefined
-					? profile.tailscale.hostname
-					: options.hostname || null,
-			stateDir:
-				options.stateDir === undefined
-					? profile.tailscale.stateDir
-					: options.stateDir || null,
-			ephemeral: profile.tailscale.ephemeral,
-			// The minted credential is for Tailscale's control plane, so a control
-			// server stored earlier (a Headscale, say) must not be kept: the node
-			// would try to join it with the Ellaworx-minted key.
-			controlUrl: null,
-			oauth: {
-				...profile.tailscale.oauth,
-				tokenUrl: credential.tokenUrl,
-				tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
-				clientId: credential.clientId,
-				tailnet: credential.tailnet,
-				apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
+	let clearedControlUrl: string | null = null;
+	const next = updateProfile(profileName, (profile) => {
+		clearedControlUrl = profile.tailscale.controlUrl;
+		return {
+			tailscale: {
+				...profile.tailscale,
+				enabled: true,
+				authMode: "oauth",
+				hostname:
+					options.hostname === undefined
+						? profile.tailscale.hostname
+						: options.hostname || null,
+				stateDir:
+					options.stateDir === undefined
+						? profile.tailscale.stateDir
+						: options.stateDir || null,
+				ephemeral: profile.tailscale.ephemeral,
+				// The minted credential is for Tailscale's control plane, so a control
+				// server stored earlier (a Headscale, say) must not be kept: the node
+				// would try to join it with the Ellaworx-minted key.
+				controlUrl: null,
+				oauth: {
+					...profile.tailscale.oauth,
+					tokenUrl: credential.tokenUrl,
+					tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
+					clientId: credential.clientId,
+					tailnet: credential.tailnet,
+					apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
+				},
 			},
-		},
+		};
 	});
 	// The secret goes into profiles/<name>/tailscale.json (mode 0600), never
 	// into config.json, and is never printed.
@@ -331,9 +337,9 @@ async function enableViaEllaworx(
 	kv("hostname", status.hostname);
 	kv("state dir", stateDirDescription(status));
 	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
-	if (profile.tailscale.controlUrl) {
+	if (clearedControlUrl) {
 		info(
-			`Cleared the stored control server (${profile.tailscale.controlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
+			`Cleared the stored control server (${clearedControlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
 		);
 	}
 
