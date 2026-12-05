@@ -777,4 +777,44 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(run.code).toBe(2);
 			expect(run.stderr).toMatch(/--tailnet only applies to --ellaworx/);
 		});
+
+		it("keeps a hostname another command stored while it waited for the lock", async () => {
+			fakeStarter();
+			const earlier = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin", "--no-up"));
+			expect(earlier.code, earlier.stderr).toBe(0);
+			await login([...CONTRACT.scopes]);
+			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
+			const held = await holdConfigLockUntilSomeoneWaits('c.profiles.default.tailscale.hostname = "agx-from-another";');
+			try {
+				const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+				expect(run.code, run.stderr).toBe(0);
+				expect(await held.sawWaiter).toBe(true);
+			} finally {
+				held.child.kill("SIGKILL");
+			}
+			expect(getProfile("default").tailscale).toMatchObject({
+				enabled: true,
+				authMode: "oauth",
+				hostname: "agx-from-another",
+			});
+		}, PATIENT_TEST_MS);
+
+		it("names a control server another command stored while it waited, when it clears it", async () => {
+			delete process.env.AGX_TAILSCALE_CONTROL_URL;
+			fakeStarter();
+			const earlier = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin", "--no-up"));
+			expect(earlier.code, earlier.stderr).toBe(0);
+			await login([...CONTRACT.scopes]);
+			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
+			const held = await holdConfigLockUntilSomeoneWaits('c.profiles.default.tailscale.controlUrl = "https://headscale.internal";');
+			try {
+				const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+				expect(run.code, run.stderr).toBe(0);
+				expect(await held.sawWaiter).toBe(true);
+				expect(run.stderr + run.stdout).toMatch(/Cleared the stored control server \(https:\/\/headscale\.internal\)/);
+			} finally {
+				held.child.kill("SIGKILL");
+			}
+			expect(getProfile("default").tailscale.controlUrl).toBeNull();
+		}, PATIENT_TEST_MS);
 	});
