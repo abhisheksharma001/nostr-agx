@@ -39,7 +39,7 @@ On December 5, 2026 (UTC) a real task exchange completed on disposable self-host
 
 | n8n | AGX node and CLI | How the node was installed | Result |
 | --- | --- | --- | --- |
-| 3.4.4 | 0.4.0 | Terminal command with default settings; separately, on screen with unverified packages enabled | Exchange completed both times |
+| 3.4.4 | 0.4.0 | Terminal command; separately, on screen with unverified packages enabled | Exchange completed both times |
 | 3.4.4 | 0.8.0 | On screen, and separately by terminal command, both with unverified packages enabled | Exchange completed both times |
 | 2.50.7 | 0.4.0 | On screen, default settings | Exchange completed |
 | 2.50.7 | 0.8.0 | On screen, default settings | Exchange completed |
