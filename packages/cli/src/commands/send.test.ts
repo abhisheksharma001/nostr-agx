@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EXIT } from "../lib/errors.js";
 import { agx, capture, sandbox } from "../test/helpers.js";
 import { sendCommand } from "./send.js";
 
@@ -69,5 +70,56 @@ describe("sendCommand transport lifecycle", () => {
 			capture(() => sendCommand(self, "hi", {})).then((run) => run.value),
 		).rejects.toThrow(/message too long/);
 		expect(mocks.stop).toHaveBeenCalledOnce();
+	});
+});
+
+describe("requestCommand --timeout", () => {
+	const RANGE_MESSAGE = "--timeout must be a whole number of milliseconds from 1 to 2147483647.";
+	const TRANSPORT_REACHED = "transport stub reached";
+
+	beforeEach(() => {
+		// A request that gets past --timeout validation stops here, so a test
+		// never waits on a relay, and a bad value that is let through shows up as
+		// a call to createTransport.
+		mocks.createTransport.mockRejectedValue(new Error(TRANSPORT_REACHED));
+	});
+
+	it.each(["abc", "30s", "", "0", "-5", "1.5", "Infinity", "2147483648", "3000000000"])(
+		"rejects --timeout %j before it opens any connection",
+		{ timeout: 5_000 },
+		async (timeout) => {
+			const self = await newIdentity();
+			const run = await agx("request", self, "agx.ping", "--timeout", timeout);
+			expect(run.code).toBe(EXIT.usage);
+			expect(run.stderr).toContain(RANGE_MESSAGE);
+			expect(run.stderr).not.toContain(`"${timeout}"`);
+			expect(mocks.createTransport).not.toHaveBeenCalled();
+		},
+	);
+
+	it("checks --timeout before it looks for an identity", { timeout: 5_000 }, async () => {
+		const run = await agx("request", "someone", "agx.ping", "--timeout", "abc");
+		expect(run.code).toBe(EXIT.usage);
+		expect(run.stderr).toContain(RANGE_MESSAGE);
+	});
+
+	it.each(["1", "30000", "2147483647", " 500 "])(
+		"lets --timeout %j through to the transport",
+		{ timeout: 5_000 },
+		async (timeout) => {
+			const self = await newIdentity();
+			const run = await agx("request", self, "agx.ping", "--timeout", timeout);
+			expect(run.code).toBe(EXIT.generic);
+			expect(run.stderr).toContain(TRANSPORT_REACHED);
+			expect(run.stderr).not.toContain(RANGE_MESSAGE);
+			expect(mocks.createTransport).toHaveBeenCalledOnce();
+		},
+	);
+
+	it("still defaults to 30 seconds when --timeout is not given", { timeout: 5_000 }, async () => {
+		const self = await newIdentity();
+		const run = await agx("request", self, "agx.ping");
+		expect(run.stderr).toContain(TRANSPORT_REACHED);
+		expect(run.stderr).not.toContain(RANGE_MESSAGE);
 	});
 });
