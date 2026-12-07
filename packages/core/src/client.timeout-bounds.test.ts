@@ -143,6 +143,37 @@ describe("AgxClient request timeout bounds", () => {
 		});
 	});
 
+	describe("a timeout above zero but below 1 ms", () => {
+		it.each([0.5, 0.999])(
+			"%s ms per request still ends the request after 1 ms",
+			async (timeoutMs) => {
+				const { transport, published } = silentTransport();
+				const alice = new AgxClient({ transport, requestTimeoutMs: 5_000 });
+				const outcome = watch(alice.request(BOB, "slow", {}, { timeoutMs }));
+
+				await vi.advanceTimersByTimeAsync(1);
+				expect(outcome).toEqual({
+					state: "rejected",
+					message: "AGX request timed out after 1ms",
+				});
+				expect(wireTimeoutMs(published)).toBe(1);
+			},
+		);
+
+		it("0.5 ms as the client's own timeout still ends the request after 1 ms", async () => {
+			const { transport, published } = silentTransport();
+			const alice = new AgxClient({ transport, requestTimeoutMs: 0.5 });
+			const outcome = watch(alice.request(BOB, "slow", {}));
+
+			await vi.advanceTimersByTimeAsync(1);
+			expect(outcome).toEqual({
+				state: "rejected",
+				message: "AGX request timed out after 1ms",
+			});
+			expect(wireTimeoutMs(published)).toBe(1);
+		});
+	});
+
 	describe("a timeout of zero", () => {
 		it("still means no deadline for one request", async () => {
 			const { transport, published } = silentTransport();
