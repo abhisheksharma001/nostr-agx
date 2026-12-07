@@ -19,6 +19,7 @@ import {
 	profileDir,
 	seenPath,
 	statePath,
+	tailscaleSecretsPath,
 } from "./paths.js";
 
 // AGX_HOME names the one folder that holds config.json, credentials.json and
@@ -125,6 +126,7 @@ describe("agxHome", () => {
 		["gatewayKeysPath", () => gatewayKeysPath("p")],
 		["gatewaySubscriptionsPath", () => gatewaySubscriptionsPath("p")],
 		["gatewayTaskOperationsPath", () => gatewayTaskOperationsPath("p")],
+		["tailscaleSecretsPath", () => tailscaleSecretsPath("p")],
 		["relayMetaPath (the relay folder)", () => relayMetaPath()],
 	])("%s gives no path while AGX_HOME is empty", (_name, path) => {
 		process.env.AGX_HOME = "";
