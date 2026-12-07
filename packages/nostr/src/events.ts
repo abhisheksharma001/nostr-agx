@@ -161,7 +161,7 @@ export function nip44PaddedLen(plaintextBytes: number): number {
 	if (plaintextBytes <= 32) {
 		return 32;
 	}
-	const nextPower = 1 << (Math.floor(Math.log2(plaintextBytes - 1)) + 1);
+	const nextPower = 2 ** (Math.floor(Math.log2(plaintextBytes - 1)) + 1);
 	const chunk = nextPower <= 256 ? 32 : nextPower / 8;
 	return chunk * (Math.floor((plaintextBytes - 1) / chunk) + 1);
 }
