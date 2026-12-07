@@ -109,13 +109,16 @@ describe("message size guard (NIP-44 plaintext cap)", () => {
 	});
 
 	it("models NIP-44 padding as the spec does, not as powers of two", async () => {
-		// The spec's own test vector. A next-power-of-two model answers 131072
-		// here, and this repo shipped one — described in prose as a "step
-		// function" with nothing in between, which is how a 2x-pessimistic bound
-		// became the justification for cutting MAX_BODY. Overhead above a power of
-		// two is capped at 12.5%.
+		// A mid-size example, not one of the spec's own vectors (those are pinned
+		// in "nip44PaddedLen against the NIP-44 spec" below). A next-power-of-two
+		// model answers 131072 here, and this repo shipped one — described in
+		// prose as a "step function" with nothing in between, which is how a
+		// 2x-pessimistic bound became the justification for cutting MAX_BODY. The
+		// chunk is one eighth of the next power of two, so above 256 bytes the
+		// padding stays under 12.5% of that next power of two.
 		expect(nip44PaddedLen(74_123)).toBe(81_920);
-		// The boundary that claim got wrong: 32769 does not double to 87892.
+		// Just above a power of two: 32769 pads to 40960, not to the next power
+		// of two (65536).
 		expect(nip44PaddedLen(32_769)).toBe(40_960);
 	});
 
