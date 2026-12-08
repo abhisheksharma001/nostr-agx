@@ -174,6 +174,40 @@ describe("AgxClient request timeout bounds", () => {
 		});
 	});
 
+	describe("a fractional timeout", () => {
+		it("per request is rounded down to whole milliseconds", async () => {
+			const { transport, published } = silentTransport();
+			const alice = new AgxClient({ transport, requestTimeoutMs: 5_000 });
+			const outcome = watch(
+				alice.request(BOB, "slow", {}, { timeoutMs: 1500.9 }),
+			);
+
+			await vi.advanceTimersByTimeAsync(1_499);
+			expect(outcome.state).toBe("pending");
+			await vi.advanceTimersByTimeAsync(1);
+			expect(outcome).toEqual({
+				state: "rejected",
+				message: "AGX request timed out after 1500ms",
+			});
+			expect(wireTimeoutMs(published)).toBe(1_500);
+		});
+
+		it("as the client's own timeout is rounded down to whole milliseconds", async () => {
+			const { transport, published } = silentTransport();
+			const alice = new AgxClient({ transport, requestTimeoutMs: 1500.9 });
+			const outcome = watch(alice.request(BOB, "slow", {}));
+
+			await vi.advanceTimersByTimeAsync(1_499);
+			expect(outcome.state).toBe("pending");
+			await vi.advanceTimersByTimeAsync(1);
+			expect(outcome).toEqual({
+				state: "rejected",
+				message: "AGX request timed out after 1500ms",
+			});
+			expect(wireTimeoutMs(published)).toBe(1_500);
+		});
+	});
+
 	describe("a timeout of zero", () => {
 		it("still means no deadline for one request", async () => {
 			const { transport, published } = silentTransport();
