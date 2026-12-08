@@ -148,8 +148,8 @@ export interface AgxClientOptions {
 	 * events the host has decided never to act on, such as ones dated before it
 	 * started listening. Tell a receipt from a message by its `receipt` field. */
 	ignore?: (event: AgxIncomingMessage | AgxIncomingReceipt) => boolean;
-	/** Default `request()` timeout in ms (default 30000; 0 disables). Values above
-	 * 2147483647 are capped; NaN or negative values use the default. */
+	/** Default `request()` timeout in ms (default 30000). 0 disables; NaN, Infinity or a negative
+	 * value uses the default; above 0 and below 1 becomes 1; fractions round down; above 2147483647 is capped. */
 	requestTimeoutMs?: number;
 	/** Poll-overlap in seconds (replay-safe redelivery of late events; default 120). */
 	pollOverlapSec?: number;
