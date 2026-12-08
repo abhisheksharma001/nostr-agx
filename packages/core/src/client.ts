@@ -148,7 +148,8 @@ export interface AgxClientOptions {
 	 * events the host has decided never to act on, such as ones dated before it
 	 * started listening. Tell a receipt from a message by its `receipt` field. */
 	ignore?: (event: AgxIncomingMessage | AgxIncomingReceipt) => boolean;
-	/** Default `request()` timeout in ms (default 30000; 0 disables). */
+	/** Default `request()` timeout in ms (default 30000; 0 disables). Values above
+	 * 2147483647 are capped; NaN or negative values use the default. */
 	requestTimeoutMs?: number;
 	/** Poll-overlap in seconds (replay-safe redelivery of late events; default 120). */
 	pollOverlapSec?: number;
@@ -221,6 +222,8 @@ interface SendRequestOptions {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** The largest delay setTimeout accepts; Node runs a larger one after 1 ms. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_WORKING_MESSAGE_CHARS = 2000;
 const DEFAULT_MAX_RESTORED_REQUESTS = 256;
 const DEFAULT_MAX_PENDING_TASK_INPUTS = 32;
@@ -254,6 +257,20 @@ const DEFAULT_MAX_DISPATCH_ATTEMPTS = 10;
  * {@link DEFAULT_POLL_OVERLAP_SEC}, for hosts that keep their own replay records:
  * an event dispatched at time `t` is dated no later than `t` plus this. */
 export const MAX_FUTURE_SKEW_SEC = 300;
+
+/** A request timeout in whole milliseconds that setTimeout can honor. A missing
+ * value, NaN, Infinity, a non-number or a negative number gives `fallback`; zero
+ * stays zero (no deadline); any other value is at least 1 and at most
+ * {@link MAX_TIMER_DELAY_MS}. */
+function normalizeRequestTimeoutMs(
+	value: number | undefined,
+	fallback: number,
+): number {
+	if (value === undefined) return fallback;
+	if (!Number.isFinite(value) || value < 0) return fallback;
+	if (value === 0) return 0;
+	return Math.min(Math.max(1, Math.floor(value)), MAX_TIMER_DELAY_MS);
+}
 
 /** The longest `error` a result may carry: the limit in `taskResultSchema`
  * (task.ts). A requester drops a result whose `error` is longer, so the task
@@ -450,8 +467,10 @@ export class AgxClient {
 		this.onMessage = opts.onMessage;
 		this.onReceipt = opts.onReceipt;
 		this.ignore = opts.ignore;
-		this.requestTimeoutMs =
-			opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+		this.requestTimeoutMs = normalizeRequestTimeoutMs(
+			opts.requestTimeoutMs,
+			DEFAULT_REQUEST_TIMEOUT_MS,
+		);
 		this.pollOverlapSec = opts.pollOverlapSec ?? DEFAULT_POLL_OVERLAP_SEC;
 		this.maxDispatchAttempts =
 			opts.maxDispatchAttempts ?? DEFAULT_MAX_DISPATCH_ATTEMPTS;
@@ -968,7 +987,10 @@ export class AgxClient {
 	): Promise<{ taskId: string; result: Promise<Output> }> {
 		this.assertRestored();
 		const taskId = opts?.taskId ?? randomId();
-		const timeoutMs = opts?.timeoutMs ?? this.requestTimeoutMs;
+		const timeoutMs = normalizeRequestTimeoutMs(
+			opts?.timeoutMs,
+			this.requestTimeoutMs,
+		);
 		const envelope: TaskRequestEnvelope = {
 			t: "req",
 			taskId,
