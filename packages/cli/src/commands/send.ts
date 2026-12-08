@@ -165,7 +165,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_REQUEST_TIMEOUT_MS = 2_147_483_647;
 
 /** `--timeout` as whole milliseconds, 1 to 2147483647. Anything else would hang the wait or end it at once. */
-function parseRequestTimeout(value: string | undefined): number {
+export function parseRequestTimeout(value: string | undefined): number {
 	if (value === undefined) {
 		return DEFAULT_REQUEST_TIMEOUT_MS;
 	}
