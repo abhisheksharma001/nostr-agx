@@ -50,7 +50,8 @@ export class AgxPublicError extends Error {
  * `@nostr-agx/core` or another one. A handler loaded from its own install
  * (`agx serve --handler x.mjs`) imports a different copy of the class than the
  * client that runs it, and `instanceof` does not match across copies. Only the
- * class sets the mark, so an error merely NAMED "AgxPublicError" is not one.
+ * class, or code that sets this registry key on purpose, carries the mark, so
+ * an error merely NAMED "AgxPublicError" is not one.
  */
 export function isAgxPublicError(value: unknown): value is AgxPublicError {
 	return value instanceof AgxPublicError || hasMark(value, PUBLIC_ERROR_MARK);
