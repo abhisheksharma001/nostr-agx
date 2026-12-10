@@ -27,6 +27,8 @@ export interface MockBuzzRelay {
 	subscriptionCount(): number;
 	/** Cut every connection that holds a subscription, as a network drop would. */
 	dropSubscribers(): void;
+	/** End every live subscription with CLOSED, as Buzz does to a removed member. */
+	endSubscriptions(reason: string): void;
 	close(): Promise<void>;
 }
 
@@ -146,6 +148,13 @@ export function startMockBuzzRelay(): Promise<MockBuzzRelay> {
 				authEvents: () => [...auths],
 				refuseInStaffReport: (pubkeyHex: string) => rejected.push(pubkeyHex),
 				subscriptionCount: () => [...subscriptions.values()].reduce((count, subs) => count + subs.length, 0),
+				endSubscriptions: (reason: string) => {
+					for (const [socket, subs] of subscriptions) {
+						for (const sub of subs.splice(0)) {
+							socket.send(JSON.stringify(["CLOSED", sub.id, reason]));
+						}
+					}
+				},
 				dropSubscribers: () => {
 					for (const [socket, subs] of subscriptions) {
 						if (subs.length > 0) {

@@ -136,4 +136,16 @@ describe("agx serve --room-listen", () => {
 
 		expect(["first", "while away", "last"].map(repliesTo)).toEqual([1, 1, 1]);
 	}, 30_000);
+
+	it("says so when the relay ends the room subscription", async () => {
+		await startServe();
+
+		// The reason is the relay's own text, so its escape codes must not reach the terminal.
+		buzz.endSubscriptions("restricted: channel access revoked\u001b[2J");
+
+		await vi.waitFor(() => {
+			expect(output.join("\n")).toContain("restricted: channel access revoked");
+		}, WAIT);
+		expect(output.join("\n")).not.toContain("\u001b[2J");
+	}, 30_000);
 });
