@@ -99,3 +99,67 @@ it("reports an entry that keeps the process alive instead of waiting forever", (
 		/^packages\/lingers: (ESM import|CJS require) of \.\/dist\/index\.(js|cjs) failed: still running after 1s \(importing must not open a socket or start a timer\)$/,
 	);
 });
+
+it("follows a nested condition to its default file", () => {
+	const dir = fakePackage(
+		"nested",
+		{
+			type: "module",
+			exports: {
+				".": {
+					import: { types: "./dist/index.d.ts", default: "./dist/index.js" },
+					require: { types: "./dist/index.d.cts", default: "./dist/index.cjs" },
+				},
+			},
+		},
+		{
+			"dist/index.js": "export const answer = 42;\n",
+			"dist/index.cjs": "module.exports = { answer: 42 };\n",
+		},
+	);
+	assert.deepEqual(smokeImport(dir, { label: "packages/nested" }), {
+		loaded: ["ESM ./dist/index.js", "CJS ./dist/index.cjs"],
+		problems: [],
+	});
+});
+
+it("reports a declared entry that names no file to load, instead of passing", () => {
+	const manifests = {
+		"types-only": { exports: { ".": { types: "./dist/index.d.ts" } } },
+		"no-default": { exports: { ".": { import: { node: "./dist/index.js" } } } },
+	};
+	for (const [name, manifest] of Object.entries(manifests)) {
+		const dir = fakePackage(name, manifest, {});
+		assert.deepEqual(smokeImport(dir, { label: `packages/${name}` }), {
+			loaded: [],
+			problems: [`packages/${name}: package.json declares exports["."] or main, but names no file to load`],
+		});
+	}
+});
+
+it("reports a load that never finishes, even when the process exits cleanly", () => {
+	// Node exits 0 for both: a top-level await nothing will resolve, and an exit during the load.
+	const dir = fakePackage("unfinished", BOTH, {
+		"dist/index.js": "await new Promise(() => {});\n",
+		"dist/index.cjs": "process.exit(0);\n",
+	});
+	assert.deepEqual(smokeImport(dir, { label: "packages/unfinished" }), {
+		loaded: [],
+		problems: [
+			"packages/unfinished: ESM import of ./dist/index.js failed: the process ended before the load finished",
+			"packages/unfinished: CJS require of ./dist/index.cjs failed: the process ended before the load finished",
+		],
+	});
+});
+
+it("counts a CJS entry as loaded once require returns, even if it exports a pending promise", () => {
+	const dir = fakePackage(
+		"exports-promise",
+		{ exports: { ".": { require: "./index.cjs" } } },
+		{ "index.cjs": "module.exports = new Promise(() => {});\n" },
+	);
+	assert.deepEqual(smokeImport(dir, { label: "packages/exports-promise" }), {
+		loaded: ["CJS ./index.cjs"],
+		problems: [],
+	});
+});
