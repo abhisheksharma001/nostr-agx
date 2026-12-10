@@ -8,6 +8,8 @@ import {
 	AgxPublicError,
 	AgxTaskDeclined,
 	AgxTaskFailedError,
+	isAgxPublicError,
+	isAgxTaskDeclined,
 } from "./errors";
 import { randomId } from "./id";
 import {
@@ -2128,7 +2130,7 @@ export class AgxClient {
 			if (err instanceof AgxTaskCanceled || active?.canceled) {
 				return;
 			}
-			if (err instanceof AgxTaskDeclined) {
+			if (isAgxTaskDeclined(err)) {
 				// The host left this task to something else that will answer it: no
 				// result from here, and the pump records it as handled.
 				this.log.debug?.("AGX: task declined by its handler", {
@@ -2141,8 +2143,13 @@ export class AgxClient {
 			// Don't leak internal error detail across the trust boundary: a handler
 			// error is arbitrary code that may carry hostnames / table names / creds.
 			// Only an explicitly-public AgxPublicError message is forwarded; anything
-			// else is reported generically and logged locally.
-			const isPublic = err instanceof AgxPublicError;
+			// else is reported generically and logged locally. It may come from
+			// another copy of this package (a handler with its own install), and its
+			// message is sent only if it is a string.
+			const publicMessage: unknown = isAgxPublicError(err)
+				? err.message
+				: undefined;
+			const isPublic = typeof publicMessage === "string";
 			if (!isPublic) {
 				this.log.error?.("AGX: task handler threw", {
 					taskId: env.taskId,
@@ -2153,9 +2160,7 @@ export class AgxClient {
 			}
 			await this.sendResult(msg.from, env.taskId, {
 				status: "failed",
-				error: isPublic
-					? fitPublicMessage((err as AgxPublicError).message)
-					: "handler failed",
+				error: isPublic ? fitPublicMessage(publicMessage) : "handler failed",
 			});
 		} finally {
 			this.taskSlots.delete(slotKey);
