@@ -713,6 +713,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// again after a reconnect. What was there when serve started is history;
 		// after that, each message is handled once.
 		const seenRoomEvents = new Set<string>();
+		// Far more than a relay replays (Buzz sends its newest 1000), so past
+		// this the oldest id can be forgotten.
+		const MAX_SEEN_ROOM_EVENTS = 10_000;
 		let roomHistoryDone = false;
 		subscribeRoom(roomClient, {
 			h: roomId,
@@ -720,11 +723,16 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 				roomHistoryDone = true;
 			},
 			onMessage: (message) => {
-				if (seenRoomEvents.has(message.eventId)) {
+				// Only messages meant for this serve are remembered: its own
+				// status lines would otherwise fill the set.
+				if (!shouldReactToRoomMessage(message, identity.publicKey) || seenRoomEvents.has(message.eventId)) {
 					return;
 				}
 				seenRoomEvents.add(message.eventId);
-				if (!roomHistoryDone || !shouldReactToRoomMessage(message, identity.publicKey)) {
+				if (seenRoomEvents.size > MAX_SEEN_ROOM_EVENTS) {
+					seenRoomEvents.delete(seenRoomEvents.values().next().value as string);
+				}
+				if (!roomHistoryDone) {
 					return;
 				}
 				const npub = toDisplayNpub(message.pubkey);

@@ -89,7 +89,9 @@ async function startServe(): Promise<void> {
 	stopServe = async () => {
 		added("SIGTERM")[0]?.("SIGTERM");
 		await done;
-		await vi.waitFor(() => expect(exit).toHaveBeenCalled(), WAIT);
+		// Exit code 0 is the end of the shutdown. Its 10s fallback exits with
+		// another code while the shutdown is still running.
+		await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), { timeout: 20_000 });
 		for (const signal of ["SIGINT", "SIGTERM"] as const) {
 			for (const listener of added(signal)) {
 				process.removeListener(signal, listener);
