@@ -60,7 +60,8 @@ afterEach(async () => {
 	await buzz.close();
 	await relay.close();
 	box.restore();
-});
+	// Longer than the shutdown wait in stopServe.
+}, 25_000);
 
 /** Start `agx serve --room-listen` and wait until its room subscription is live. */
 async function startServe(): Promise<void> {
