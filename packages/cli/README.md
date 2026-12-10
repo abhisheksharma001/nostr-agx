@@ -530,8 +530,9 @@ hook for untagged prose typed by a human in Buzz (its own posts, status lines an
 addressed elsewhere are ignored). Return `{ text, status?, to? }` to post a reply —
 addressed to the sender, tagged `status: "agent"` — or `undefined` to post nothing.
 `room.message` is never advertised as a task capability. Each serve posts at most 20
-such replies. Messages already in the room when `serve` starts are not answered. Each
-later message is handled once, including one posted while the connection was down.
+such replies. Messages already in the room when `serve` starts are neither printed nor
+answered. Each later message is handled once, including one posted while the
+connection was down.
 
 Setup, demo scripts and the interconnection guide: [`docs/buzz.md`](../../docs/buzz.md).
 
