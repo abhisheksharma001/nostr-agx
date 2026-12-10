@@ -709,10 +709,22 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// is bounded: a chatty room must not become an infinite echo chamber.
 		const MAX_ROOM_REPLIES = 20;
 		let roomReplies = 0;
+		// The relay sends what the room already holds, then EOSE, and does both
+		// again after a reconnect. What was there when serve started is history;
+		// after that, each message is handled once.
+		const seenRoomEvents = new Set<string>();
+		let roomHistoryDone = false;
 		subscribeRoom(roomClient, {
 			h: roomId,
+			onEose: () => {
+				roomHistoryDone = true;
+			},
 			onMessage: (message) => {
-				if (!shouldReactToRoomMessage(message, identity.publicKey)) {
+				if (seenRoomEvents.has(message.eventId)) {
+					return;
+				}
+				seenRoomEvents.add(message.eventId);
+				if (!roomHistoryDone || !shouldReactToRoomMessage(message, identity.publicKey)) {
 					return;
 				}
 				const npub = toDisplayNpub(message.pubkey);
