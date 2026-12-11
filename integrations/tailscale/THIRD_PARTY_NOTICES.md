@@ -122,8 +122,11 @@ The first build reproduced the assets. The second supplied the inventory map. Re
 JavaScript; the other 54 entries are upstream `client/web` files. The CSS also contains
 `tailwindcss`'s preflight, so the inventory has 41 npm packages. Versions below are the exact
 installed versions from the lockfile. Package names link to the licence evidence described below.
-A recursive check of those 41 packages for `NOTICE`, `COPYRIGHT` and `PATENTS` files found only
-`tslib/CopyrightNotice.txt`, which repeats the 0BSD terms reproduced below.
+A recursive check of those 41 packages for `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, `COPYRIGHT`
+and `PATENTS` files found 24 licence files and only `tslib/CopyrightNotice.txt`, which repeats the
+0BSD terms reproduced below. The nested `tailwindcss/src/css/LICENSE` and `lib/css/LICENSE` are
+identical and are reproduced below because preflight CSS is emitted. Nested licences for
+`glob-parent` and `value-parser` cover build-only code that is not emitted.
 
 Nine packages in the production dependency graph had no JavaScript source-map entry and are not in
 the emitted JavaScript: `@radix-ui/react-arrow`, `@radix-ui/react-collapsible`,
@@ -1672,6 +1675,41 @@ SOFTWARE.
 MIT License
 
 Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: Tailwind CSS preflight
+
+The emitted CSS contains `tailwindcss/src/css/preflight.css`. Its nested
+[`src/css/LICENSE`](https://github.com/tailwindlabs/tailwindcss/blob/v3.3.3/src/css/LICENSE) adds
+these copyright notices to the top-level Tailwind licence above. `lib/css/LICENSE` is byte-identical
+(SHA-256 `c15f7afc9058d8a9995c2922a4c5812ac16a17647b2eb84014bb2fccada131c9`).
+
+```text
+MIT License
+
+Copyright (c) Nicolas Gallagher
+Copyright (c) Jonathan Neal
+Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (sindresorhus.com)
+Copyright (c) Adam Wathan
+Copyright (c) Jonathan Reinink
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
