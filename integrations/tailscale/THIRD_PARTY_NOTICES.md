@@ -12,8 +12,9 @@ launcher's own code is under this package's MIT `LICENSE`.
 
 It was put together with the steps below. They were run by hand and with a script that is not part of
 this repository; they are written down so that the file can be redone when the launcher's modules change.
-The texts were read on 2026-11-26 (the check for licence files in subdirectories and the
-`zstd/internal/xxhash` text on 2026-11-27). The binaries were only read, never run.
+The Go module texts were read on 2026-11-26 (the check for licence files in subdirectories and the
+`zstd/internal/xxhash` text on 2026-11-27). The embedded web asset inventory and its texts were
+checked on 2026-12-12. The binaries were only read, never run.
 
 1. Build the five launcher binaries: `make -C integrations/tailscale/launcher build-all` (Go 1.27.4, the
    version in `launcher/go.mod`; the output is in `launcher/dist/<platform>/`).
@@ -89,12 +90,115 @@ from its GitHub mirror; `golang.zx2c4.com/wintun` from `git.zx2c4.com`.
 | [`gvisor.dev/gvisor`](https://github.com/google/gvisor/blob/a6f909f08a72/LICENSE) | `v0.0.0-20260915211658-a6f909f08a72` | Apache-2.0 (some files MIT or BSD-3-Clause, as its LICENSE says) | all platforms |
 | [`tailscale.com`](https://github.com/tailscale/tailscale/blob/v1.104.7/LICENSE) | `v1.104.7` | BSD-3-Clause | all platforms |
 
+## Embedded web client assets
+
+`github.com/tailscale/web-client-prebuilt` embeds `build/index.html`, one compressed JavaScript
+bundle, one compressed CSS bundle and one Inter WOFF2 font into every launcher binary. The pinned
+module is `v0.0.0-20260917222731-e0ed2d0d0fea` (commit
+`e0ed2d0d0fea36f1a3d11a2724eabed86e333bfd`, Go module zip hash
+`h1:ah5jt6ZnxMvNclt6kBBoLcMpLLjMA44PTsnov2y7gpU=`). All four asset byte strings were found in
+all five staged binaries, alongside the module version reported by `go version -m`.
+
+The asset repository's [build run `35281869572`](https://github.com/tailscale/web-client-prebuilt/actions/runs/35281869572)
+records upstream `tailscale/tailscale` commit `6608b9a387513e69ed260e323376a17aa4029084`. A checkout
+of that commit and its `client/web/yarn.lock` was installed with Yarn 1.22.19 and built with Vite
+5.4.21. The rebuilt files were byte-identical to the decompressed pinned assets (the host's Node
+22.22.2 required `--ignore-engines`, since upstream pins 22.14.0):
+
+- JavaScript: 284,557 bytes, SHA-256 `9427b61e93f124bbea9756f5a5022c1c3f2b29ddfe6fd79f65ddb7dd647b17a0`.
+- CSS: 43,541 bytes, SHA-256 `6158b0c2d0b0755b072d01abd89dbbb5f0a639073d99bbd586ed846ce2472461`.
+- Inter font: 37,780 bytes, SHA-256 `39e72c0794c12f2dbb14a0f61ca946b535f795b1478fcf795bd26e5cb52ded34`.
+
+From `client/web` in that checkout, the commands used were:
+
+```sh
+npx -y yarn@1.22.19 install --frozen-lockfile --non-interactive --ignore-engines
+npx -y yarn@1.22.19 --ignore-engines build
+node --input-type=module -e "import { build } from 'vite'; await build({ build: { sourcemap: true } })"
+```
+
+The first build reproduced the assets. The second supplied the inventory map. Rebuilding with Vite's
+`sourcemap: true` gave 122 source entries and exactly 40 `node_modules` packages in the emitted
+JavaScript; the other 54 entries are upstream `client/web` files. The CSS also contains
+`tailwindcss`'s preflight, so the inventory has 41 npm packages. Versions below are the exact
+installed versions from the lockfile. Package names link to the licence evidence described below.
+A recursive check of those 41 packages for `NOTICE`, `COPYRIGHT` and `PATENTS` files found only
+`tslib/CopyrightNotice.txt`, which repeats the 0BSD terms reproduced below.
+
+Nine packages in the production dependency graph had no JavaScript source-map entry and are not in
+the emitted JavaScript: `@radix-ui/react-arrow`, `@radix-ui/react-collapsible`,
+`@radix-ui/react-use-rect`, `@radix-ui/rect`, `client-only`, `detect-node-es`, `invariant`,
+`js-tokens` and `loose-envify`. Build tools whose own code is not emitted, including PostCSS and
+autoprefixer, are not listed. `tailwindcss` is included because its preflight CSS is emitted.
+
+| Package | Version | Licence | Emitted evidence |
+|---|---|---|---|
+| [`@babel/runtime`](https://unpkg.com/@babel/runtime@7.28.2/LICENSE) | `7.28.2` | MIT | JavaScript |
+| [`@floating-ui/core`](https://unpkg.com/@floating-ui/core@1.5.0/LICENSE) | `1.5.0` | MIT | JavaScript |
+| [`@floating-ui/dom`](https://unpkg.com/@floating-ui/dom@1.5.3/LICENSE) | `1.5.3` | MIT | JavaScript |
+| [`@floating-ui/react-dom`](https://unpkg.com/@floating-ui/react-dom@2.0.4/LICENSE) | `2.0.4` | MIT | JavaScript |
+| [`@floating-ui/utils`](https://unpkg.com/@floating-ui/utils@0.1.6/LICENSE) | `0.1.6` | MIT | JavaScript |
+| [`@radix-ui/primitive`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-compose-refs`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-context`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-dialog`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.5` | MIT | JavaScript |
+| [`@radix-ui/react-dismissable-layer`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.5` | MIT | JavaScript |
+| [`@radix-ui/react-focus-guards`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-focus-scope`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.4` | MIT | JavaScript |
+| [`@radix-ui/react-id`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-popover`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.7` | MIT | JavaScript |
+| [`@radix-ui/react-popper`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.1.3` | MIT | JavaScript |
+| [`@radix-ui/react-portal`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.4` | MIT | JavaScript |
+| [`@radix-ui/react-presence`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-primitive`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.3` | MIT | JavaScript |
+| [`@radix-ui/react-slot`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.2` | MIT | JavaScript |
+| [`@radix-ui/react-use-callback-ref`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-use-controllable-state`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-use-escape-keydown`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.3` | MIT | JavaScript |
+| [`@radix-ui/react-use-layout-effect`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`@radix-ui/react-use-size`](https://github.com/radix-ui/primitives/blob/ee4e3197bffe7dde669d6bbf8c30fef97b65e49d/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`aria-hidden`](https://unpkg.com/aria-hidden@1.2.3/LICENSE) | `1.2.3` | MIT | JavaScript |
+| [`classnames`](https://unpkg.com/classnames@2.3.2/LICENSE) | `2.3.2` | MIT | JavaScript |
+| [`get-nonce`](https://unpkg.com/get-nonce@1.0.1/LICENSE) | `1.0.1` | MIT | JavaScript |
+| [`react`](https://unpkg.com/react@18.2.0/LICENSE) | `18.2.0` | MIT | JavaScript |
+| [`react-dom`](https://unpkg.com/react-dom@18.2.0/LICENSE) | `18.2.0` | MIT | JavaScript |
+| [`react-remove-scroll`](https://unpkg.com/react-remove-scroll@2.5.5/LICENSE) | `2.5.5` | MIT | JavaScript |
+| [`react-remove-scroll-bar`](https://github.com/theKashey/react-remove-scroll-bar/blob/7301c160fda44cb8cf2b9fdfde61efad35736196/LICENSE) | `2.3.4` | MIT | JavaScript |
+| [`react-style-singleton`](https://github.com/theKashey/react-style-singleton/blob/a9f1e49f013d0e875a8f3378572462f125425bf3/LICENSE) | `2.2.1` | MIT | JavaScript |
+| [`scheduler`](https://unpkg.com/scheduler@0.23.0/LICENSE) | `0.23.0` | MIT | JavaScript |
+| [`swr`](https://unpkg.com/swr@2.2.4/LICENSE) | `2.2.4` | MIT | JavaScript |
+| [`tslib`](https://unpkg.com/tslib@2.6.2/LICENSE.txt) | `2.6.2` | 0BSD | JavaScript |
+| [`use-callback-ref`](https://unpkg.com/use-callback-ref@1.3.0/LICENSE) | `1.3.0` | MIT | JavaScript |
+| [`use-sidecar`](https://unpkg.com/use-sidecar@1.1.2/LICENSE) | `1.1.2` | MIT | JavaScript |
+| [`use-sync-external-store`](https://unpkg.com/use-sync-external-store@1.2.0/LICENSE) | `1.2.0` | MIT | JavaScript |
+| [`wouter`](https://github.com/molefrog/wouter/blob/v2.12.1/package.json#L89-L92) | `2.12.1` | ISC | JavaScript |
+| [`zustand`](https://unpkg.com/zustand@4.4.7/LICENSE) | `4.4.7` | MIT | JavaScript |
+| [`tailwindcss`](https://unpkg.com/tailwindcss@3.3.3/LICENSE) | `3.3.3` | MIT | CSS preflight |
+
+The Radix npm tarballs do not contain a licence file. Their package metadata declares MIT; the
+linked Radix repository licence at commit `ee4e3197bffe7dde669d6bbf8c30fef97b65e49d` is the same
+text as the current repository licence and is reproduced below. `react-remove-scroll-bar@2.3.4` and
+`react-style-singleton@2.2.1` also have no licence file in their npm tarballs or version tags. Their
+package metadata declares MIT. The style-singleton repository added its 2017 licence at commit
+`a9f1e49f013d0e875a8f3378572462f125425bf3`; remove-scroll-bar added a 2025 licence at commit
+`7301c160fda44cb8cf2b9fdfde61efad35736196`. Both later repository texts are reproduced below with
+that chronology stated, rather than claiming they shipped in the npm tarballs. `wouter`'s npm tarball
+and version 2.12.1 source tree contain no separate licence or copyright file. Its package metadata
+names Alexey Taktarov as author and ISC as licence; the ISC terms are reproduced below without
+inventing a copyright year.
+
+The embedded font's name table says `Copyright 2020 The Inter Project Authors`,
+`Version 3.019;git-0a5106e0b` and gives the SIL OFL URL. The same revision identifies
+[`rsms/inter` commit `0a5106e0b`](https://github.com/rsms/inter/commit/0a5106e0bde18df09374066bf3a7998e3546307d).
+The shipped font is a Latin, upright-only subset: all 224 Unicode-mapped glyphs compared have the
+same outlines and metrics as upstream v3.19, with the same `wght` axis and no `slnt` axis. The
+[`v3.19 LICENSE.txt`](https://github.com/rsms/inter/blob/v3.19/LICENSE.txt), including its
+2016-2020 Inter Project Authors copyright and SIL OFL 1.1 text, is reproduced below.
+
 ## Not checked
 
-- `github.com/tailscale/web-client-prebuilt` embeds a prebuilt web page (JavaScript, CSS and a font
-  file named Inter) into every binary. Banner comments in its JavaScript name React (MIT) and
-  classnames (MIT) next to Tailscale's own code. The bundle may contain other npm packages without
-  a banner, and the licence of the font file itself was not read; neither is listed here.
+- The web inventory covers emitted JavaScript, CSS and font assets, not every package installed by
+  the upstream build. The source-map and CSS evidence above determines its scope.
 - A module can carry other licence files for code inside its subdirectories. Each module's repository
   tree at the pinned version was searched for files named `LICENSE`, `LICENCE`, `COPYING`, `NOTICE` or
   `PATENTS` below the top level, and the result was compared with the package paths found in the five
@@ -1247,4 +1351,445 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## Web asset licence texts
+
+Identical texts are printed once with the packages they cover. Package versions and source links
+are in the inventory above.
+
+### MIT: `@babel/runtime`
+
+```text
+MIT License
+
+Copyright (c) 2014-present Sebastian McKenzie and other contributors
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### MIT: Floating UI packages
+
+Covers `@floating-ui/core`, `@floating-ui/dom`, `@floating-ui/react-dom` and `@floating-ui/utils`.
+
+```text
+MIT License
+
+Copyright (c) 2021-present Floating UI contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### MIT: Radix UI packages
+
+Covers `@radix-ui/primitive`, `@radix-ui/react-compose-refs`, `@radix-ui/react-context`,
+`@radix-ui/react-dialog`, `@radix-ui/react-dismissable-layer`, `@radix-ui/react-focus-guards`,
+`@radix-ui/react-focus-scope`, `@radix-ui/react-id`, `@radix-ui/react-popover`,
+`@radix-ui/react-popper`, `@radix-ui/react-portal`, `@radix-ui/react-presence`,
+`@radix-ui/react-primitive`, `@radix-ui/react-slot`, `@radix-ui/react-use-callback-ref`,
+`@radix-ui/react-use-controllable-state`, `@radix-ui/react-use-escape-keydown`,
+`@radix-ui/react-use-layout-effect` and `@radix-ui/react-use-size`.
+
+```text
+MIT License
+
+Copyright (c) 2022 WorkOS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: Anton Korzunov packages
+
+Covers `aria-hidden`, `react-remove-scroll`, `react-style-singleton`, `use-callback-ref` and
+`use-sidecar`. `react-remove-scroll-bar` has the later 2025 copyright in the next section.
+
+```text
+MIT License
+
+Copyright (c) 2017 Anton Korzunov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: `react-remove-scroll-bar`
+
+The package metadata declares MIT. This text was added to the source repository in 2025 at the
+linked commit; it was not present in the 2.3.4 npm tarball.
+
+```text
+MIT License
+
+Copyright (c) 2025 Anton Korzunov <thekashey@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: `classnames`
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2018 Jed Watson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: `get-nonce`
+
+```text
+MIT License
+
+Copyright (c) 2020 Anton Korzunov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: React packages
+
+Covers `react`, `react-dom`, `scheduler` and `use-sync-external-store`.
+
+```text
+MIT License
+
+Copyright (c) Facebook, Inc. and its affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: `swr`
+
+```text
+MIT License
+
+Copyright (c) 2023 Vercel, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### 0BSD: `tslib`
+
+`LICENSE.txt` and `CopyrightNotice.txt` carry the same terms.
+
+```text
+Copyright (c) Microsoft Corporation.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+```
+
+### ISC: `wouter`
+
+Package metadata author attribution: Alexey Taktarov. No separate copyright year appears in the
+published package or version 2.12.1 source tree. The standard ISC terms follow.
+
+```text
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL ISC BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+### MIT: `zustand`
+
+```text
+MIT License
+
+Copyright (c) 2019 Paul Henschel
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT: `tailwindcss`
+
+```text
+MIT License
+
+Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### SIL OFL 1.1: Inter
+
+The embedded subset's name table also carries `Copyright 2020 The Inter Project Authors
+(https://github.com/rsms/inter)`. This is the complete `v3.19/LICENSE.txt`:
+
+```text
+Copyright (c) 2016-2020 The Inter Project Authors.
+"Inter" is trademark of Rasmus Andersson.
+https://github.com/rsms/inter
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION AND CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
