@@ -13,7 +13,7 @@ pnpm build:launcher
 `make -C launcher build-all` cross-compiles to `launcher/dist/<platform>/`, then
 `scripts/stage-binaries.mjs` copies those files into `../bin/`. Those binaries are generated and
 are not checked in; stage them locally when testing. The CI workflow and the release workflow
-([`publish.yml`](../../../.github/workflows/publish.yml)) run the same staging step before they test and pack, so a
-published package carries the binaries.
+([`publish.yml`](../../../.github/workflows/publish.yml)) run the same staging step before they
+test and pack, so a published package carries the binaries.
 
 Run the Go tests with `make -C launcher test`.

@@ -12,8 +12,8 @@ changes for hosts that do not use them.
 
 This is the **SDK integration** for applications that build their own transport.
 
-It requires `@nostr-agx/nostr` 0.7.0 or later, the first release that exposes the `relayProxy`
-transport option.
+It requires `@nostr-agx/nostr` `^0.8.0`; the `relayProxy` transport option was first published
+in 0.7.0.
 
 ## Install
 
@@ -28,12 +28,13 @@ transport alone does not pull in the bundled binaries. Install both packages, pl
 The native launcher for the host platform ships inside the package under `bin/<platform>/`. Set
 `AGX_TAILSCALE_BINARY` to use your own build instead; `startBundledTailscale()` and
 `bundledBinaryPath()` are exported for direct use. The binaries are not checked in: the release
-workflow ([`publish.yml`](../../.github/workflows/publish.yml)) builds them for each published version, and in a git
-checkout you cross-compile them from `launcher/` with `pnpm build:launcher` (requires Go 1.27.4 or
-later, the version in `launcher/go.mod`).
+workflow ([`publish.yml`](../../.github/workflows/publish.yml)) builds them for each published
+version, and in a git checkout you cross-compile them from `launcher/` with `pnpm build:launcher`
+(requires Go 1.27.4 or later, the version in `launcher/go.mod`).
 
 The binaries link the Go standard library and other Go modules under their own licences;
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) lists them and reproduces each text. It is not a legal review.
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) lists them and reproduces each text. It is not
+a legal review.
 
 ## Use
 

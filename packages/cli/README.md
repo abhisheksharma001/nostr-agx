@@ -266,6 +266,7 @@ carries the node's identity, so it never crosses a real network unencrypted.
 default), the node joins Tailscale's own control plane exactly as before.
 Reset with `--control-url ""`. See
 [integrations/tailscale/docs/tailscale.md](../../integrations/tailscale/docs/tailscale.md).
+
 ### Joining an Ellaworx-managed tailnet
 
 If your org runs an Ellaworx tailnet, its OAuth broker (Ellaworx epic EL-461)
@@ -309,8 +310,8 @@ agx serve
   value. If the node joins but cannot reach the relay, the assigned tag is
   likely missing an ACL grant to the relay.
 
-Once NOS-16 lands, `agx tailscale enable --ellaworx` will be the shortcut for
-the `--oauth-url`/`--oauth-client-id` pair above.
+`agx tailscale enable --ellaworx` is the shortcut for the
+`--oauth-url`/`--oauth-client-id` pair above.
 
 ### No secret to copy: `--ellaworx`
 
@@ -444,7 +445,8 @@ discoverable, advertise from a `serve` that actually serves something.
 
 Whatever the flags, a message body cannot pose as a header line: every line of
 it is indented (a break is any of `\n`, `\r`, `\v`, `\f`, U+0085, U+2028,
-U+2029), and control characters, ANSI escapes included, print as U+FFFD, the Unicode replacement character.
+U+2029), and control characters, ANSI escapes included, print as U+FFFD, the Unicode
+replacement character.
 The peer-supplied ids on header lines (`contextId`, a task's `taskId`, a
 receipt's `refEventId`) get the same treatment, and a task payload prints as
 one-line JSON.

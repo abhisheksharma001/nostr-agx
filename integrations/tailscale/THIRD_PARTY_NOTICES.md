@@ -35,7 +35,8 @@ The texts were read on 2026-11-26 (the check for licence files in subdirectories
 
 The list below is what `go version -m` reports for the five launcher binaries (macOS arm64 and x64,
 Linux arm64 and x64, Windows x64), built with Go 1.27.4, not just what `go.mod` lists: `go.mod` also
-names `github.com/google/go-cmp`, which none of the five binaries contains. Every version below equals
+names `github.com/akutz/memconn` and `github.com/google/go-cmp`, which none of the five binaries
+contains. Every version below equals
 the one in `launcher/go.mod`. When `launcher/go.mod` changes, run `go version -m` on the new binaries
 and update this file. Each licence was read from the module's upstream
 repository at that exact version; the link goes to the file that was read. The `golang.org/x/*`

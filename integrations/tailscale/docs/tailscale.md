@@ -119,6 +119,7 @@ agx tailscale up
 loopback host (`localhost`, `127.0.0.1`, `::1`) for a Headscale on this
 machine — a control URL carries the node's identity, so it never crosses a
 real network unencrypted. Reset to the default with `--control-url ""`.
+
 ## Joining an Ellaworx-managed tailnet
 
 An Ellaworx tailnet broker (Ellaworx epic EL-461) exposes OAuth client
@@ -301,8 +302,8 @@ none of it was run against a tailnet.
 
 - The node tells the control server that it opted out: the host information it
   sends carries a `NoLogsNoSupport` field that is set from the variable.
-- The node does not report network flow logs (the admin console's record of
-  which nodes connected to which). Tailscale's page says nodes report flow
+- The node does not report network flow logs (Tailscale's record of which
+  nodes connected to which). Tailscale's page says nodes report flow
   information "when network flow logs are enabled (and not using
   `--no-logs-no-support`)".
 - A tailnet that has network flow logs turned on can stop the node. When the
