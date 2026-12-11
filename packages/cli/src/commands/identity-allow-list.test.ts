@@ -10,7 +10,7 @@ import { agx, sandbox } from "../test/helpers.js";
 // `agx identity allow --list` prints the saved allowlist. An entry that is not a valid peer key (an
 // npub or a 64-character hex pubkey) is nearly always there because config.json was edited by hand:
 // `identity allow` refuses such a value, with one known gap (an npub that carries 20 bytes, for
-// example, is accepted and stored as 40 hex characters; see open issue #55). It may be a secret key
+// example, is accepted and stored as 40 hex characters; see issue #55). It may be a secret key
 // pasted into the wrong place, so the listing must never print its text, in the readable output or
 // in `--json`. It names the entry by its place instead.
 
