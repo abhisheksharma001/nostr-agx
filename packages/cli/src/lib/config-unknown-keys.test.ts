@@ -78,6 +78,32 @@ describe("saving config keeps the keys this version does not know", () => {
 		expect(alpha).not.toHaveProperty("futureBeta");
 	});
 
+	it("keeps unknown keys nested inside object-valued known profile settings", () => {
+		writeConfig({
+			...handMade(),
+			profiles: {
+				alpha: {
+					tailscale: {
+						enabled: true,
+						futureTailscale: { keep: true },
+						oauth: {
+							tokenAuth: "post",
+							futureOauth: "keep-oauth",
+						},
+					},
+				},
+			},
+		});
+
+		updateProfile("alpha", { nip05: "bot@acme.com" });
+
+		const { tailscale } = readConfig().profiles.alpha;
+		expect(tailscale.enabled).toBe(true);
+		expect(tailscale.futureTailscale).toEqual({ keep: true });
+		expect(tailscale.oauth.tokenAuth).toBe("post");
+		expect(tailscale.oauth.futureOauth).toBe("keep-oauth");
+	});
+
 	it("keeps them through the real commands: config set and config use", async () => {
 		writeConfig(handMade());
 
