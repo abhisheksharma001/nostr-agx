@@ -84,10 +84,10 @@ describe("saving config keeps the keys this version does not know", () => {
 			profiles: {
 				alpha: {
 					tailscale: {
-						enabled: true,
+						enabled: false,
 						futureTailscale: { keep: true },
 						oauth: {
-							tokenAuth: "post",
+							tokenAuth: "basic",
 							futureOauth: "keep-oauth",
 						},
 					},
@@ -95,7 +95,14 @@ describe("saving config keeps the keys this version does not know", () => {
 			},
 		});
 
-		updateProfile("alpha", { nip05: "bot@acme.com" });
+		const profile = getProfile("alpha");
+		updateProfile("alpha", {
+			tailscale: {
+				...profile.tailscale,
+				enabled: true,
+				oauth: { ...profile.tailscale.oauth, tokenAuth: "post" },
+			},
+		});
 
 		const { tailscale } = readConfig().profiles.alpha;
 		expect(tailscale.enabled).toBe(true);

@@ -171,8 +171,9 @@ export function loadConfig(): AgxConfig {
 
 /**
  * Write `config.json`. A key this version does not know (a newer version wrote
- * it, or someone added it by hand), at the top level or inside a profile, is
- * written back as it was read, after the known keys. Known keys are always
+ * it, or someone added it by hand), at the top level or inside a profile,
+ * including object-valued profile settings, is written back as it was read,
+ * after the known keys. Known keys are always
  * written from `config`.
  */
 export function saveConfig(config: AgxConfig): void {
@@ -195,10 +196,6 @@ export function saveConfig(config: AgxConfig): void {
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set(
 	Object.keys(configSchema.shape),
 );
-const KNOWN_PROFILE_KEYS: ReadonlySet<string> = new Set(
-	Object.keys(profileSchema.shape),
-);
-
 /** `value` if it is a JSON object, else null (an array, a string, a number...). */
 function asObject(value: unknown): Record<string, unknown> | null {
 	return typeof value === "object" && !Array.isArray(value)
@@ -226,6 +223,36 @@ function unknownKeysOf(
 	);
 }
 
+function objectSchema(schema: z.core.$ZodType): z.ZodObject | null {
+	if (schema instanceof z.ZodObject) {
+		return schema;
+	}
+	if (schema instanceof z.ZodDefault || schema instanceof z.ZodPrefault) {
+		return objectSchema(schema.unwrap());
+	}
+	return null;
+}
+
+function mergeUnknownKeys(
+	value: Record<string, unknown>,
+	stored: unknown,
+	schema: z.ZodObject,
+): Record<string, unknown> {
+	const storedObject = asObject(stored);
+	const merged = { ...value };
+	for (const [key, fieldSchema] of Object.entries(schema.shape)) {
+		const nestedSchema = objectSchema(fieldSchema);
+		const nested = asObject(merged[key]);
+		if (nestedSchema && nested) {
+			merged[key] = mergeUnknownKeys(nested, storedObject?.[key], nestedSchema);
+		}
+	}
+	return {
+		...merged,
+		...unknownKeysOf(storedObject, new Set(Object.keys(schema.shape))),
+	};
+}
+
 /** `config` plus the unknown keys now on disk, each on the profile (or the top
  * level) it was read from. A profile that is not in `config` is not written. */
 function withUnknownKeys(config: AgxConfig): Record<string, unknown> {
@@ -236,10 +263,7 @@ function withUnknownKeys(config: AgxConfig): Record<string, unknown> {
 		profiles: Object.fromEntries(
 			Object.entries(config.profiles).map(([name, profile]) => [
 				name,
-				{
-					...profile,
-					...unknownKeysOf(storedProfiles?.[name], KNOWN_PROFILE_KEYS),
-				},
+				mergeUnknownKeys(profile, storedProfiles?.[name], profileSchema),
 			]),
 		),
 		...unknownKeysOf(stored, KNOWN_CONFIG_KEYS),
