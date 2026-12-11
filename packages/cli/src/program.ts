@@ -767,7 +767,7 @@ export function buildProgram(): Command {
 				const replacement = missingMessageLine(text);
 				write(
 					replacement ??
-						(holdsSecretKey(text) ? PARSER_ERROR_WITH_SECRET_KEY : text),
+						(parserErrorText(text)),
 				);
 			},
 		})
