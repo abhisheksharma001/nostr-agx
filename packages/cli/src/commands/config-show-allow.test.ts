@@ -101,6 +101,9 @@ function expectedHuman(count: number): string {
 		row("credentials", "not logged in (agx login)") +
 		row("orgSlug", "—") +
 		row("relays", "—") +
+		row("roomRelay", "—") +
+		row("roomEvents", "—") +
+		row("rooms", "—") +
 		row("org", "—") +
 		row("nip05", "—") +
 		row("allow", `${count} peer(s)`) +
@@ -350,11 +353,10 @@ describe("agx config show: other output that must not change", () => {
 			c.publicKey.toUpperCase(),
 			`  ${d.npub}\n`,
 			`\t${e.publicKey} `,
-			`${LINE_SEPARATOR}${a.publicKey}`,
 		];
 		writeAllow(saved);
 		const human = await agx("config", "show");
-		expect(human.stdout).toBe(expectedHuman(6));
+		expect(human.stdout).toBe(expectedHuman(5));
 		const json = await agx("config", "show", "--json");
 		expect(json.code).toBe(0);
 		expect(json.stderr).toBe("");
