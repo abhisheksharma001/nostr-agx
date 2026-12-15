@@ -19,7 +19,7 @@ import {
 } from "../lib/identity.js";
 import { heading, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { identityPath } from "../lib/paths.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { refuseSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
 import { readStdin } from "../lib/stdin.js";
 
@@ -195,6 +195,8 @@ export function identityDenyCommand(
 	// is taken out by exact match, as `identity allow --list` shows it. Anything else must be a valid peer.
 	const remove = new Set(
 		peers.map((p) => {
+			// Before the exact match: a secret key is refused here, as everywhere a peer is read, so `deny` never removes one or prints it.
+			refuseSecretKey(p, "peer");
 			const listed = p.trim().toLowerCase();
 			return profile.allow.includes(listed) ? listed : toHexPubkey(p, "peer");
 		}),
