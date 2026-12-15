@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startBundledTailscale } from "./launcher";
 
@@ -176,6 +176,40 @@ describe("the state directory when the caller names none", () => {
 		await expect(startBundledTailscale({ binary, timeoutMs: 5_000 })).rejects.toThrow(
 			/exited before reporting/,
 		);
+	});
+
+	it.skipIf(!posix)("does not look in the current directory when HOME is empty", async () => {
+		// os.homedir() answers "" for an empty HOME, and a path built from "" is relative to the
+		// current directory: a node saved in some other folder's ./.nostr-agx must not be picked up.
+		await saveNodeInOldDirectory();
+		const log = join(home, "args-empty-home");
+		const fixedLog = join(home, "stand-in-fixed-log");
+		await writeFile(
+			fixedLog,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > '${log}'\necho socks5://agx:secret@127.0.0.1:43240\nexec cat >/dev/null\n`,
+			{ mode: 0o755 },
+		);
+		await chmod(fixedLog, 0o755);
+		const before = process.cwd();
+		process.chdir(home);
+		process.env.HOME = "";
+		try {
+			const proxy = await startBundledTailscale({
+				binary: fixedLog,
+				authKey: "tskey-auth-empty-home",
+				timeoutMs: 5_000,
+			});
+			try {
+				const dir = stateDirectoryOf((await readFile(log, "utf8")).split("\n").filter(Boolean));
+				expect(isAbsolute(dir), `state directory was ${dir}`).toBe(true);
+			} finally {
+				await proxy.stop();
+			}
+		} finally {
+			process.chdir(before);
+		}
+		// What the folder held is left alone.
+		expect(existsSync(join(oldDirectory(), "tailscaled.state"))).toBe(true);
 	});
 
 	it.skipIf(!posix)("uses a directory the caller names as it is, and the node is not ephemeral", async () => {
