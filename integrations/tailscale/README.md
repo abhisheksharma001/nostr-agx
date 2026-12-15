@@ -163,12 +163,26 @@ is never logged.
   your process and does not stop the listeners after it: the error is printed as a process warning
   (code `AGX_TAILSCALE_ONEXIT_LISTENER`) and, on the handle from `startBundledTailscale()`, kept in
   `listenerErrors`. Each listener is called once.
-- **State directory.** Without `stateDir`, each node gets its own private temporary directory
-  (`agx-tailscale-XXXXXX` in your operating system's temporary folder, mode 0700, POSIX).
-  It holds the node's private keys, so it is deleted as soon as the launcher stops. Pass `stateDir`
-  to keep a node's identity between runs; a directory you pass is never deleted. tsnet ignores a
-  new auth key once its state already holds a node, so a key's tags are applied only the first time
-  a directory is used.
+- **State directory.** What `startBundledTailscale()` does when you pass no `stateDir`
+  (`startTailscaleRelayProxy()` passes your `stateDir` and `ephemeral` on unchanged):
+  1. If `~/.nostr-agx/tailscale` already holds `tailscaled.state`, that directory is used and is
+     kept when the node stops, as in releases before this one. Earlier releases of the SDK kept
+     every node that had no `stateDir` there, so a call with no `authKey` still rejoins the node
+     saved there, and a single-use key that was spent there is not needed again (tsnet ignores an
+     auth key once the state holds a node). `ephemeral` stays off unless you pass it. The path is
+     under the home directory the launcher is given (`HOME`, or `USERPROFILE` on Windows).
+  2. Otherwise the node gets its own private temporary directory (`agx-tailscale-XXXXXX` in your
+     operating system's temporary folder, mode 0700, POSIX) and is registered as **ephemeral**, so
+     a restart does not add one more device to your tailnet. The directory holds the node's private
+     keys, so it is deleted as soon as the launcher stops. This node cannot resume: each run needs
+     an auth key that can enrol a new device. Pass `ephemeral: false` if you want a normal node
+     anyway; each run is then a new device that stays on the tailnet.
+  3. Pass `stateDir` to keep a node's identity between runs. A directory you pass is used as it
+     is, is never deleted, and the node is not ephemeral unless you pass `ephemeral: true`. tsnet
+     ignores a new auth key once its state already holds a node, so a key's tags are applied only
+     the first time a directory is used.
+
+  The `agx` command line is not affected: it always names a directory (see below).
   - *Removed:* when `stop()` is awaited (or the launcher ends on its own), and, as a last resort,
     when the whole process ends through `process.exit()`, an uncaught exception or an unhandled
     promise rejection (checked by tests with a stand-in launcher). The last-resort removal is
@@ -248,10 +262,14 @@ is never logged.
     when it cannot read it. So the value is passed on only when it is one of `1`, `t`, `T`, `TRUE`,
     `true`, `True`, `0`, `f`, `F`, `FALSE`, `false`, `False`. Any other value is left out, with one
     line on stderr that names the variable and not its value.
-- **Log upload.** tsnet uploads Tailscale client logs to `log.tailscale.com` by default.
+- **Log upload.** tsnet uploads Tailscale client logs to `log.tailscale.com` by default, also when
+  `controlUrl` names a control server you run yourself (Headscale and the like): the upload address
+  is fixed in tsnet and is not taken from `controlUrl` (see
+  [Tailscale log upload](docs/tailscale.md#tailscale-log-upload) for the source).
   `disableLogUpload: true` sets `TS_NO_LOGS_NO_SUPPORT=true` for the launcher to turn that off, and
-  it wins over the value in your environment. It is off unless you ask, and the `agx` command line
-  has no flag for it yet. Side effects, as of 2026-11-27:
+  it wins over the value in your environment. It is off unless you ask. The `agx` command line has
+  no flag for it yet; a `TS_NO_LOGS_NO_SUPPORT` in the environment of the `agx` command reaches the
+  launcher (see Environment above). Side effects, as of 2026-11-27:
   - Tailscale's logging page says the switch "disables telemetry and opts the device out of any
     support that would require that telemetry for debugging"
     (<https://tailscale.com/docs/features/logging>, read live 2026-11-27).
@@ -323,6 +341,8 @@ host code that dials `nostr-tools` directly is unaffected. Use separate transpor
 Tailscale state directories) for separate tailnet nodes.
 
 **Tailscale logs.** By default the bundled tsnet node uploads Tailscale client
-logs to `log.tailscale.com`, and `TS_NO_LOGS_NO_SUPPORT` set in your shell does
-not reach the launcher. See [Tailscale log upload](docs/tailscale.md#tailscale-log-upload)
-for what that means and the wrapper that turns it off today.
+logs to `log.tailscale.com`, also with a control server of your own. Pass
+`disableLogUpload: true`, or set `TS_NO_LOGS_NO_SUPPORT=true` in the environment of the
+process (the launcher inherits that one variable; see Environment above), to turn it
+off. See [Tailscale log upload](docs/tailscale.md#tailscale-log-upload) for what that
+means and what the switch costs.

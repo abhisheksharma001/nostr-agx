@@ -102,7 +102,9 @@ tailscaleRelayProxy({
 
 The bundled launcher takes the same value as `--control-url`, which becomes
 `tsnet.Server.ControlURL`. Unset, the node joins Tailscale's own control
-plane, as before.
+plane, as before. A control server of your own does not stop the node from
+uploading its client logs to Tailscale; see
+[Tailscale log upload](#tailscale-log-upload).
 
 In the CLI the URL lives in the profile (and `agx tailscale status` shows
 which control plane a node joins):
@@ -285,11 +287,22 @@ binaries are generated and are not checked in; stage them locally when testing.
 ## Tailscale log upload
 
 By default the bundled tsnet node uploads Tailscale's client logs to Tailscale's
-logging service, `log.tailscale.com`, and the launcher does not turn that off.
-Tailscale describes these logs as information about the client's own operation
-and its attempts to contact other nodes; its
+logging service, `log.tailscale.com`, and the launcher does not turn that off unless
+you ask (see below). Tailscale describes these logs as information about the client's
+own operation and its attempts to contact other nodes; its
 [logging overview](https://tailscale.com/docs/features/logging) and privacy
 policy say what is collected and how it is used.
+
+**This is so with a control server of your own too** (see
+[A non-Tailscale control server](#a-non-tailscale-control-server-headscale-and-friends)):
+the upload address is fixed in tsnet and is not taken from `controlUrl`. In tsnet
+v1.104.7, `startLogger` (`tsnet/tsnet.go` lines 1100-1138, called from the server's start at
+line 884 whatever the control URL) builds the upload client for `logtail.DefaultHost`
+(`logtail/config.go` line 18, `log.tailscale.com`), and `ControlURL` is not read there.
+Read in the source with `gh api` on 2026-12-15 (live; the release tag resolves to commit
+`cbc74fe48ef1b1649f69a4d9a602319427e25102`); not run against a network. Tailscale's logging
+overview (read live 2026-12-15) says each Tailscale agent streams its logs to
+`log.tailscale.com` and does not mention an exception for a self-hosted control server.
 
 To opt out, `TS_NO_LOGS_NO_SUPPORT=true` has to be in the environment of the
 launcher process. Tailscale's documentation says this also opts the device out
@@ -314,11 +327,22 @@ none of it was run against a tailnet.
   (`ipn/ipnlocal/local.go`, `setControlClientStatusLocked`). So do not use the
   opt-out on a tailnet that needs flow logs; ask whoever runs the tailnet first.
 
-Today that variable does not reach the launcher on its own: the SDK starts it
-with only `HOME` and the auth key, so setting `TS_NO_LOGS_NO_SUPPORT` in your
-shell has no effect. There is no `agx` or SDK option for it. What works today is
-a small wrapper script that you start in place of the bundled launcher by
-setting `AGX_TAILSCALE_BINARY` (or the SDK's `binary` option) to its path:
+The launcher is started with a short list of variables, not your whole environment: `HOME` and
+the auth key, plus a few when they are set (see "Environment" in the
+[package README](../README.md#state-directory-exit-notice-environment-and-logs)).
+`TS_NO_LOGS_NO_SUPPORT` is one of them, so there are three ways to opt out:
+
+- **In code**, pass `disableLogUpload: true` to `startBundledTailscale()` or
+  `startTailscaleRelayProxy()`. It sets `TS_NO_LOGS_NO_SUPPORT=true` for the launcher and wins over a
+  different value in your environment. It is off unless you ask.
+- **With the `agx` command**, which has no flag or profile key for it yet, put
+  `TS_NO_LOGS_NO_SUPPORT=true` in the environment of the command (for example
+  `export TS_NO_LOGS_NO_SUPPORT=true` before `agx serve`). The launcher inherits it. Tailscale reads
+  the value as a yes/no value and stops the whole launcher when it cannot read it, so the value is
+  passed on only when it is one of `1`, `t`, `T`, `TRUE`, `true`, `True`, `0`, `f`, `F`, `FALSE`,
+  `false`, `False`; any other value is left out, with one line on stderr that names the variable.
+- **A wrapper script** that you start in place of the bundled launcher, by setting
+  `AGX_TAILSCALE_BINARY` (or the SDK's `binary` option) to its path:
 
 ```sh
 #!/bin/sh
@@ -327,10 +351,12 @@ exec /path/to/bin/<platform>/agx-tailscale "$@"
 ```
 
 Make it executable. `<platform>` is the folder for your system under the
-package's `bin/`, such as `darwin-arm64` or `linux-x64`. This was checked on
-macOS by watching the bundled launcher's network connections: without the
-variable it tried to reach `log.tailscale.com`, and with it it did not. The
-wrapper is a shell script, so it has not been tried on Windows.
+package's `bin/`, such as `darwin-arm64` or `linux-x64`. The wrapper is the one way that also works
+with a release of the package from before the launcher inherited the variable. Watching the bundled
+launcher's network connections on macOS, without the variable it tried to reach `log.tailscale.com`,
+and with it (through the wrapper) it did not. That was not repeated for `disableLogUpload` or for the
+inherited variable: tests with a stand-in launcher check that the variable reaches it, and nothing
+was run against a tailnet. The wrapper is a shell script, so it has not been tried on Windows.
 
 ## Troubleshooting
 
