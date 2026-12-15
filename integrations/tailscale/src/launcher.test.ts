@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from "vitest";
 import { bundledBinaryPath, ensureExecutable, startBundledTailscale } from "./launcher";
 
 const posix = process.platform !== "win32";
+// chmod does not stop root, so a test that relies on a folder that cannot be emptied cannot run as root.
+const root = posix && process.getuid?.() === 0;
 const supportedPlatforms = new Set([
 	"darwin-arm64",
 	"darwin-x64",
@@ -530,7 +532,7 @@ describe("the default state directory when the whole process ends", () => {
 		60_000,
 	);
 
-	it.skipIf(!posix)("is deleted at exit when stop() could not delete it", async () => {
+	it.skipIf(!posix || root)("is deleted at exit when stop() could not delete it", async () => {
 		// The directory has a folder that cannot be emptied, so the removal in stop()
 		// fails. The host then gives the folder its permissions back and ends: the exit
 		// listener must still know about the directory.
