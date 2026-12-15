@@ -9,7 +9,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -150,8 +150,11 @@ function defaultNodeState(ephemeral: boolean | undefined): {
 } {
 	let saved: string | undefined;
 	try {
-		const old = join(homedir(), ".nostr-agx", "tailscale");
-		if (existsSync(join(old, "tailscaled.state"))) saved = old;
+		// An empty HOME makes homedir() answer "", and a path built from that is relative to the
+		// current directory: not a place a node was saved.
+		const home = homedir();
+		const old = join(home, ".nostr-agx", "tailscale");
+		if (isAbsolute(home) && existsSync(join(old, "tailscaled.state"))) saved = old;
 	} catch {
 		// No home directory to look in: there is no saved node.
 	}

@@ -170,7 +170,8 @@ is never logged.
      every node that had no `stateDir` there, so a call with no `authKey` still rejoins the node
      saved there, and a single-use key that was spent there is not needed again (tsnet ignores an
      auth key once the state holds a node). `ephemeral` stays off unless you pass it. The path is
-     under the home directory the launcher is given (`HOME`, or `USERPROFILE` on Windows).
+     under the home directory as Node reports it (`os.homedir()`: `HOME`, or `USERPROFILE` on
+     Windows). If that is empty or not an absolute path, the old directory is not looked at.
   2. Otherwise the node gets its own private temporary directory (`agx-tailscale-XXXXXX` in your
      operating system's temporary folder, mode 0700, POSIX) and is registered as **ephemeral**, so
      a restart does not add one more device to your tailnet. The directory holds the node's private
