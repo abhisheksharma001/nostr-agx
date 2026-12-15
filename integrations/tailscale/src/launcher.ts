@@ -8,7 +8,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -131,6 +131,38 @@ function releaseOwnedStateDir(dir: string): void {
 	}
 }
 
+/**
+ * Where the node lives, and whether it is ephemeral, when the caller names no `stateDir`.
+ * This is the one place that decides it.
+ *
+ * - If the directory the launcher used before this package gave each node its own,
+ *   `~/.nostr-agx/tailscale`, already holds `tailscaled.state`, use it and keep it. A program
+ *   that relied on it still rejoins the same node, with or without an auth key, and a
+ *   single-use key spent there is not asked for again. `ephemeral` stays off unless asked.
+ * - Otherwise make a private temporary directory, deleted when the launcher ends, and make
+ *   the node ephemeral unless the caller passed `ephemeral`, so that a restart does not leave
+ *   one more device on the tailnet.
+ */
+function defaultNodeState(ephemeral: boolean | undefined): {
+	stateDir: string;
+	owned: boolean;
+	ephemeral: boolean;
+} {
+	let saved: string | undefined;
+	try {
+		const old = join(homedir(), ".nostr-agx", "tailscale");
+		if (existsSync(join(old, "tailscaled.state"))) saved = old;
+	} catch {
+		// No home directory to look in: there is no saved node.
+	}
+	if (saved) return { stateDir: saved, owned: false, ephemeral: ephemeral ?? false };
+	return {
+		stateDir: mkdtempSync(join(tmpdir(), "agx-tailscale-")),
+		owned: true,
+		ephemeral: ephemeral ?? true,
+	};
+}
+
 export interface StartBundledTailscaleOptions {
 	/**
 	 * Tailscale auth key, handed to the launcher as TS_AUTHKEY. The launcher does
@@ -143,21 +175,34 @@ export interface StartBundledTailscaleOptions {
 	hostname?: string;
 	/**
 	 * Persistent tsnet state directory. A node enrolled in it is reused, and the
-	 * directory is kept when the launcher stops. When omitted, the launcher gets a
-	 * private temporary directory of its own (`agx-tailscale-XXXXXX` under the
-	 * operating system's temporary folder, mode 0700), so two processes never share
-	 * one node identity. It holds the node's private keys. It is deleted when the
-	 * launcher ends, and when this process exits through process.exit(), an
-	 * uncaught exception or an unhandled rejection. It is left behind when the
-	 * process is ended by SIGKILL or by a signal it has no handler for (SIGINT,
-	 * SIGTERM and SIGHUP by default): this module installs no signal handlers, so a
-	 * host that wants it removed there handles the signal and calls `stop()`.
-	 * A directory you pass is never deleted.
+	 * directory is kept when the launcher stops. A directory you pass is never
+	 * deleted.
+	 *
+	 * When omitted:
+	 * - If `~/.nostr-agx/tailscale` (the directory earlier versions used for every
+	 *   node without a `stateDir`) already holds `tailscaled.state`, it is used and
+	 *   kept, as before. A call with no `authKey` then rejoins the node saved there.
+	 * - Otherwise the launcher gets a private temporary directory of its own
+	 *   (`agx-tailscale-XXXXXX` under the operating system's temporary folder, mode
+	 *   0700), so two processes never share one node identity, and the node is
+	 *   registered as ephemeral unless you pass `ephemeral`, so a restart does not
+	 *   add a device to the tailnet. The directory holds the node's private keys. It
+	 *   is deleted when the launcher ends, and when this process exits through
+	 *   process.exit(), an uncaught exception or an unhandled rejection. It is left
+	 *   behind when the process is ended by SIGKILL or by a signal it has no handler
+	 *   for (SIGINT, SIGTERM and SIGHUP by default): this module installs no signal
+	 *   handlers, so a host that wants it removed there handles the signal and calls
+	 *   `stop()`.
 	 */
 	stateDir?: string;
 	/** Alternative coordination server URL. */
 	controlUrl?: string;
-	/** Register an ephemeral node. */
+	/**
+	 * Register an ephemeral node. Defaults to false, except when no `stateDir` is
+	 * given and no node is saved in `~/.nostr-agx/tailscale`: then the node lives in
+	 * a throwaway directory and defaults to true. Pass `false` to register a normal
+	 * node anyway; each run is then a new device.
+	 */
 	ephemeral?: boolean;
 	/**
 	 * Do not let Tailscale upload this node's client logs to log.tailscale.com,
@@ -234,7 +279,7 @@ export async function startBundledTailscale(
 		hostname,
 		stateDir,
 		controlUrl,
-		ephemeral = false,
+		ephemeral,
 		disableLogUpload,
 		tags = [],
 		listen,
@@ -274,11 +319,13 @@ export async function startBundledTailscale(
 	}
 
 	const executable = binary ?? process.env.AGX_TAILSCALE_BINARY ?? resolveBinary();
-	// Without a directory of its own the launcher would fall back to
-	// ~/.nostr-agx/tailscale, shared by every process: two nodes would race on one
-	// state file, and tsnet ignores a new auth key (and its tags) once the state
-	// holds a node.
-	const ownedStateDir = stateDir ? undefined : mkdtempSync(join(tmpdir(), "agx-tailscale-"));
+	// A caller who names no directory gets the one defaultNodeState() picks. Left to
+	// itself the launcher would use ~/.nostr-agx/tailscale for every node, shared by
+	// every process: two nodes would race on one state file, and tsnet ignores a new
+	// auth key (and its tags) once the state holds a node. A node already saved there
+	// is the one exception, so that an existing caller still finds it.
+	const node = stateDir ? undefined : defaultNodeState(ephemeral);
+	const ownedStateDir = node?.owned ? node.stateDir : undefined;
 	if (ownedStateDir) keepOwnedStateDir(ownedStateDir);
 	const removeOwnedStateDir = (): void => {
 		if (!ownedStateDir) return;
@@ -291,12 +338,12 @@ export async function startBundledTailscale(
 		}
 	};
 	const args = ["--exit-on-stdin-eof", "--connect-timeout", `${Math.ceil(timeoutMs)}ms`];
-	const stateDirectory = stateDir || ownedStateDir;
+	const stateDirectory = stateDir || node?.stateDir;
 	if (stateDirectory) args.push("--state-dir", stateDirectory);
 	if (hostname) args.push("--hostname", hostname);
 	if (controlUrl) args.push("--control-url", controlUrl);
 	if (listen) args.push("--listen", listen);
-	if (ephemeral) args.push("--ephemeral");
+	if (node ? node.ephemeral : ephemeral) args.push("--ephemeral");
 	if (tags.length > 0) args.push("--tags", tags.join(","));
 
 	// Minimal environment: the allowlist above and the auth key. Do not pass the

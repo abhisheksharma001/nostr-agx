@@ -40,13 +40,18 @@ export interface TailscaleStartOptions {
 	hostname?: string;
 	/**
 	 * Persistent tsnet state directory. A node enrolled in it is reused, and the
-	 * directory is kept when the node stops. When omitted, the node gets a private
-	 * temporary directory of its own, deleted when it stops.
+	 * directory is kept when the node stops. When omitted: a node already saved in
+	 * `~/.nostr-agx/tailscale` is used and kept, as before; otherwise the node gets a
+	 * private temporary directory of its own, deleted when it stops.
 	 */
 	stateDir?: string;
 	/** Alternative coordination server URL. */
 	controlUrl?: string;
-	/** Register an ephemeral node. */
+	/**
+	 * Register an ephemeral node. Defaults to false, except that a node with no
+	 * `stateDir` and nothing saved in `~/.nostr-agx/tailscale` (so it lives in a
+	 * throwaway directory) defaults to true.
+	 */
 	ephemeral?: boolean;
 	/**
 	 * Do not let Tailscale upload this node's client logs to `log.tailscale.com`,
