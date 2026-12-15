@@ -51,8 +51,9 @@ describe("a peer given as an npub that does not carry 32 bytes", () => {
 });
 
 // An older agx accepted an npub that does not carry 32 bytes and stored the hex of what came out.
-// That entry matches no sender, `identity allow --list` shows it as hex, and `agx inbox` refuses to
-// start while it is there. Refusing new ones is not enough: `identity deny` has to take an old one out.
+// That entry matches no sender, `identity allow --list` names it by its position without showing it, and
+// `agx inbox` refuses to start while it is there. Refusing new ones is not enough: `identity deny` has
+// to take an old one out, given the text as it is stored in config.json.
 describe("an allowlist entry stored by an older agx for an npub of the wrong length", () => {
 	const GOOD = "cd".repeat(32);
 	const JUNK = "ab".repeat(20);

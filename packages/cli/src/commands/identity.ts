@@ -192,7 +192,9 @@ export function identityDenyCommand(
 	const profileName = resolveProfileName(options.profile);
 	const profile = getProfile(profileName);
 	// An entry stored by an older agx for an npub of the wrong length is not a valid peer any more, so it
-	// is taken out by exact match, as `identity allow --list` shows it. Anything else must be a valid peer.
+	// is taken out by exact match on the text stored in config.json (`agx config path` shows where it is;
+	// `identity allow --list` names such an entry by its position and does not show it). Anything else
+	// must be a valid peer.
 	const remove = new Set(
 		peers.map((p) => {
 			// Before the exact match: a secret key is refused here, as everywhere a peer is read, so `deny` never removes one or prints it.
