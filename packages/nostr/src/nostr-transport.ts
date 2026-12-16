@@ -565,7 +565,8 @@ export class NostrTransport implements AgxTransport {
 		// its message carried, are now worth saving (review N2, N1).
 		const inboundAt = this.memorySeen.inbound.get(recipient);
 		if (inboundAt !== undefined) {
-			this.recordSighting(recipient, inboundAt);
+			// Saved only because we answer it: the droppable tier (review m-f).
+			this.recordSighting(recipient, inboundAt, { answered: true });
 		}
 		const inboundKey = this.memorySeen.inboundKeys.get(recipient);
 		if (inboundKey !== undefined) {
@@ -710,11 +711,17 @@ export class NostrTransport implements AgxTransport {
 	 * (review m-b). A full store is warned about once; a failing one is logged.
 	 * Neither stops the send.
 	 */
-	private recordSighting(peer: string, createdAt: number): void {
+	private recordSighting(
+		peer: string,
+		createdAt: number,
+		options?: { answered: true },
+	): void {
 		this.memorySeen.saved.record(peer, createdAt);
 		let recorded: boolean;
 		try {
-			recorded = this.hybridSeen.record(peer, createdAt);
+			recorded = options
+				? this.hybridSeen.record(peer, createdAt, options)
+				: this.hybridSeen.record(peer, createdAt);
 		} catch (err) {
 			this.logger?.warn?.(
 				"AGX: could not record that a peer uses nip44+mlkem768; its downgrade protection is not saved",

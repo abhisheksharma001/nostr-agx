@@ -58,11 +58,16 @@ export {
 export {
 	createMemoryHybridSeenStore,
 	dropOldestKeys,
+	forgetInTiers,
 	HYBRID_INBOUND_SEEN_MAX,
+	HYBRID_SEEN_MAX_ANSWERED_PEERS,
 	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
 	type LearnedKey,
+	recordInTiers,
+	type SightingTiers,
+	sightingInTiers,
 	isSightingTime,
 } from "./hybrid-seen";
 export * from "./ids";

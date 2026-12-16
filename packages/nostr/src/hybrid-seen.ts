@@ -28,8 +28,15 @@ export interface HybridSeenStore {
 	/** The newest sighting time for `peer` (hex pubkey), or undefined. */
 	get(peer: string): number | undefined;
 	/** Raise `peer`'s time to at least `createdAt`. False when it was not
-	 * recorded (the store is full and `peer` is new, or the time is invalid). */
-	record(peer: string, createdAt: number): boolean;
+	 * recorded (the store is full and `peer` is new, or the time is invalid).
+	 *
+	 * `answered`: the sighting is saved only because this agent answered the
+	 * peer's hybrid message (review m-f). Such peers go in their own capped
+	 * tier that drops the oldest when full, so answering strangers cannot fill
+	 * the store: dropping one only puts that peer back to first-contact
+	 * protection. Card sightings are kept and never evicted; a peer whose card
+	 * is seen moves to the kept tier. A store without tiers may ignore it. */
+	record(peer: string, createdAt: number, options?: { answered?: boolean }): boolean;
 	/** Drop `peer` if its time is older than `newerThan` (the `created_at` of a
 	 * signed card that no longer lists hybrid), and its learned key if that is
 	 * older too. */
@@ -68,11 +75,13 @@ export function isSightingTime(t: number): boolean {
 /** A sighting store kept in memory (the library default). */
 export function createMemoryHybridSeenStore(options?: {
 	maxPeers?: number;
+	maxAnsweredPeers?: number;
 	maxKeys?: number;
 }): HybridSeenStore {
 	const maxPeers = options?.maxPeers ?? HYBRID_SEEN_MAX_PEERS;
+	const maxAnswered = options?.maxAnsweredPeers ?? HYBRID_SEEN_MAX_ANSWERED_PEERS;
 	const maxKeys = options?.maxKeys ?? HYBRID_SEEN_MAX_KEYS;
-	const seen = new Map<string, number>();
+	const tiers: SightingTiers = { peers: {}, answered: {} };
 	const keys = new Map<string, LearnedKey>();
 	return {
 		getKey: (peer) => keys.get(peer),
@@ -83,29 +92,85 @@ export function createMemoryHybridSeenStore(options?: {
 			keys.set(peer, { key, at });
 			dropOldestKeys(keys, maxKeys);
 		},
-		get: (peer) => seen.get(peer),
-		record(peer, createdAt) {
-			if (!isSightingTime(createdAt)) {
-				return false;
-			}
-			const current = seen.get(peer);
-			if (current === undefined && seen.size >= maxPeers) {
-				return false;
-			}
-			seen.set(peer, Math.max(current ?? 0, createdAt));
-			return true;
-		},
+		get: (peer) => sightingInTiers(tiers, peer),
+		record: (peer, createdAt, opts) =>
+			recordInTiers(tiers, peer, createdAt, opts?.answered === true, maxPeers, maxAnswered),
 		forget(peer, newerThan) {
-			const current = seen.get(peer);
-			if (current !== undefined && newerThan > current) {
-				seen.delete(peer);
-			}
+			forgetInTiers(tiers, peer, newerThan);
 			const key = keys.get(peer);
 			if (key !== undefined && newerThan > key.at) {
 				keys.delete(peer);
 			}
 		},
 	};
+}
+
+/** Default cap on the answered tier (see {@link HybridSeenStore.record}). */
+export const HYBRID_SEEN_MAX_ANSWERED_PEERS = 10_000;
+
+/** A store's sightings in two tiers: `peers` (card sightings and peers moved
+ * there by a card; never evicted) and `answered` (saved only because this
+ * agent answered them; oldest dropped when full). A peer is in one tier. */
+export interface SightingTiers {
+	peers: Record<string, number>;
+	answered: Record<string, number>;
+}
+
+/** The newest sighting of `peer` in either tier. */
+export function sightingInTiers(tiers: SightingTiers, peer: string): number | undefined {
+	return tiers.peers[peer] ?? tiers.answered[peer];
+}
+
+/** The tiered `record` every store shares (max-merge; see
+ * {@link HybridSeenStore.record}). Mutates `tiers`. */
+export function recordInTiers(
+	tiers: SightingTiers,
+	peer: string,
+	createdAt: number,
+	answered: boolean,
+	maxPeers: number,
+	maxAnswered: number,
+): boolean {
+	if (!isSightingTime(createdAt)) {
+		return false;
+	}
+	const kept = tiers.peers[peer];
+	const inAnswered = tiers.answered[peer];
+	if (!answered || kept !== undefined) {
+		if (kept === undefined && Object.keys(tiers.peers).length >= maxPeers) {
+			return false;
+		}
+		tiers.peers[peer] = Math.max(kept ?? 0, inAnswered ?? 0, createdAt);
+		delete tiers.answered[peer];
+		return true;
+	}
+	tiers.answered[peer] = Math.max(inAnswered ?? 0, createdAt);
+	let entries = Object.entries(tiers.answered);
+	while (entries.length > maxAnswered) {
+		let oldest = entries[0] as [string, number];
+		for (const entry of entries) {
+			if (entry[1] < oldest[1]) {
+				oldest = entry;
+			}
+		}
+		delete tiers.answered[oldest[0]];
+		entries = Object.entries(tiers.answered);
+	}
+	return true;
+}
+
+/** Drop `peer` from either tier if its time is older than `newerThan`. True
+ * when something was dropped. Mutates `tiers`. */
+export function forgetInTiers(tiers: SightingTiers, peer: string, newerThan: number): boolean {
+	let dropped = false;
+	for (const tier of [tiers.peers, tiers.answered]) {
+		const current = tier[peer];
+		if (current !== undefined && newerThan > current) {
+			delete tier[peer];
+			dropped = true;
+		}
+	}
+	return dropped;
 }
 
 /** Drop the keys with the oldest time until at most `max` are left. */
