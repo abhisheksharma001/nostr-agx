@@ -15,6 +15,7 @@ import {
 import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
 import {
 	createIdentity,
+	createMlKemKey,
 	createMlKemKeyFile,
 	type MlKemKeyFile,
 	readMlKemKeyFile,
@@ -55,6 +56,11 @@ export interface IdentityOptions {
  * PROVISIONAL: opt-in by holding the key. Turning it off is deleting the file
  * and publishing the card again; messages sealed to the key cannot be read
  * after that, which is also why replacing it needs --force.
+ *
+ * A new key never takes the place of one that is already there, even when
+ * another run wrote its file after this run looked: the file is created with
+ * a hard link, which fails if the name is taken (see `onlyIfAbsent`). --force
+ * is the one way to replace a key, by an atomic rename.
  */
 export function identityHybridKeyCommand(options: IdentityOptions): void {
 	const profileName = resolveProfileName(options.profile);
@@ -64,15 +70,10 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 			remediation: "Create one first:  agx identity new",
 		});
 	}
+	// Checked first so a key that is there is refused before another is made;
+	// the link below is what makes it safe when the file appears after this.
 	if (mlKemKeyExists(profileName) && !options.force) {
-		throw new AgxCliError(
-			`Profile "${profileName}" already has an ML-KEM key.`,
-			{
-				exitCode: EXIT.config,
-				remediation:
-					"Messages already sealed to it can only be read with it. To replace it anyway:\n    agx identity hybrid-key --force",
-			},
-		);
+		throw alreadyHasKeyError(profileName);
 	}
 	// The key it replaces stays as a retired key (see createMlKemKeyFile), so
 	// wraps already sealed to it still open until they expire. A file that does
@@ -83,7 +84,12 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 	} catch {
 		replacing = undefined;
 	}
-	saveMlKemKey(profileName, createMlKemKeyFile(replacing));
+	const file = createMlKemKeyFile(replacing);
+	if (options.force) {
+		saveMlKemKey(profileName, file);
+	} else if (!createMlKemKey(profileName, file)) {
+		throw alreadyHasKeyError(profileName);
+	}
 	// Read back through the loader, so what is reported is what will be used.
 	const secretKey = loadMlKemSecretKey(profileName) as Uint8Array;
 	const publicKeySha256 = createHash("sha256")
@@ -102,6 +108,14 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 		scheme: HYBRID_ENCRYPTION,
 		publicKeySha256,
 		file: mlKemKeyPath(profileName),
+	});
+}
+
+function alreadyHasKeyError(profileName: string): AgxCliError {
+	return new AgxCliError(`Profile "${profileName}" already has an ML-KEM key.`, {
+		exitCode: EXIT.config,
+		remediation:
+			"Messages already sealed to it can only be read with it. To replace it anyway:\n    agx identity hybrid-key --force",
 	});
 }
 

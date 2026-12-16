@@ -128,6 +128,12 @@ export function saveMlKemKey(profile: string, file: MlKemKeyFile): void {
 	writePrivateJson(mlKemKeyPath(profile), file);
 }
 
+/** Save a first key for the profile, but never over a file that is already
+ * there (see `onlyIfAbsent`). False when there was one: it was left as it was. */
+export function createMlKemKey(profile: string, file: MlKemKeyFile): boolean {
+	return writePrivateJson(mlKemKeyPath(profile), file, { onlyIfAbsent: true });
+}
+
 export function mlKemKeyExists(profile: string): boolean {
 	return existsSync(mlKemKeyPath(profile));
 }
