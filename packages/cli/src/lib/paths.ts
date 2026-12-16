@@ -31,6 +31,8 @@ import { configError } from "./errors.js";
  *     credentials.json                    API keys, one per profile, each bound
  *                                         to the one origin it may be sent to
  *     profiles/<name>/identity.json       the secret key
+ *     profiles/<name>/mlkem768.json       ML-KEM-768 secret key: only when hybrid
+ *                                         (nip44+mlkem768) is on (`agx identity hybrid-key`)
  *     profiles/<name>/state.json          cursor + listing id
  *     profiles/<name>/seen.json           replay-protection ids
  *     profiles/<name>/pending-login.json  an `agx login` waiting for approval
@@ -80,6 +82,11 @@ export function profileDir(profile: string): string {
 
 export function identityPath(profile: string): string {
 	return join(profileDir(profile), "identity.json");
+}
+
+/** The ML-KEM-768 secret key that turns on hybrid (`nip44+mlkem768`). */
+export function mlKemKeyPath(profile: string): string {
+	return join(profileDir(profile), "mlkem768.json");
 }
 
 export function statePath(profile: string): string {

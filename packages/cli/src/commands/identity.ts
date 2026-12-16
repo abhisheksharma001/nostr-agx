@@ -1,4 +1,10 @@
-import { normalizePubkey, toNpub } from "@nostr-agx/nostr";
+import { createHash } from "node:crypto";
+import {
+	HYBRID_ENCRYPTION,
+	mlKemPublicKeyFromSecretKey,
+	normalizePubkey,
+	toNpub,
+} from "@nostr-agx/nostr";
 import kleur from "kleur";
 import {
 	effectiveProfile,
@@ -9,7 +15,11 @@ import {
 import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
 import {
 	createIdentity,
+	createMlKemKeyFile,
 	identityExists,
+	loadMlKemSecretKey,
+	mlKemKeyExists,
+	saveMlKemKey,
 	identityFromSecret,
 	loadIdentity,
 	loadIdentityFile,
@@ -18,7 +28,7 @@ import {
 	toNsec,
 } from "../lib/identity.js";
 import { heading, info, json, kv, ok, say, warn } from "../lib/output.js";
-import { identityPath } from "../lib/paths.js";
+import { identityPath, mlKemKeyPath } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
 import { readStdin } from "../lib/stdin.js";
@@ -30,6 +40,57 @@ export interface IdentityOptions {
 	hex?: boolean;
 	nsec?: boolean;
 	stdin?: boolean;
+}
+
+/**
+ * `agx identity hybrid-key`: give this profile an ML-KEM-768 key, which turns
+ * on the hybrid post-quantum scheme `nip44+mlkem768` (NOS-31). From then on
+ * every transport this profile makes advertises the scheme and the key's
+ * public half in its Agent Card, opens hybrid seals, and seals with hybrid to
+ * peers that list it. Prints only a hash of the public half, never the key.
+ *
+ * PROVISIONAL: opt-in by holding the key. Turning it off is deleting the file
+ * and publishing the card again; messages sealed to the key cannot be read
+ * after that, which is also why replacing it needs --force.
+ */
+export function identityHybridKeyCommand(options: IdentityOptions): void {
+	const profileName = resolveProfileName(options.profile);
+	if (!identityExists(profileName)) {
+		throw new AgxCliError(`Profile "${profileName}" has no identity.`, {
+			exitCode: EXIT.config,
+			remediation: "Create one first:  agx identity new",
+		});
+	}
+	if (mlKemKeyExists(profileName) && !options.force) {
+		throw new AgxCliError(
+			`Profile "${profileName}" already has an ML-KEM key.`,
+			{
+				exitCode: EXIT.config,
+				remediation:
+					"Messages already sealed to it can only be read with it. To replace it anyway:\n    agx identity hybrid-key --force",
+			},
+		);
+	}
+	saveMlKemKey(profileName, createMlKemKeyFile());
+	// Read back through the loader, so what is reported is what will be used.
+	const secretKey = loadMlKemSecretKey(profileName) as Uint8Array;
+	const publicKeySha256 = createHash("sha256")
+		.update(mlKemPublicKeyFromSecretKey(secretKey))
+		.digest("hex");
+	heading("hybrid key created");
+	kv("profile", profileName);
+	kv("scheme", HYBRID_ENCRYPTION);
+	kv("public key sha256", publicKeySha256);
+	kv("file", mlKemKeyPath(profileName));
+	say("");
+	info(
+		"Publish the card again (agx serve --advertise, or the gateway) so peers see the key.",
+	);
+	json({
+		scheme: HYBRID_ENCRYPTION,
+		publicKeySha256,
+		file: mlKemKeyPath(profileName),
+	});
 }
 
 export function identityNewCommand(options: IdentityOptions): void {

@@ -74,6 +74,10 @@ export function createTransport(
 		ws: withHandshakeTimeout(HANDSHAKE_TIMEOUT_MS),
 		logger,
 		relayProxy,
+		// Hybrid (nip44+mlkem768) is on exactly when the profile holds a key.
+		...(identity.mlKemSecretKey
+			? { mlKem: { secretKey: identity.mlKemSecretKey } }
+			: {}),
 	});
 }
 
