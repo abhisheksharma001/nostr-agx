@@ -150,33 +150,26 @@ export function mlKemKeyExists(profile: string): boolean {
 	return existsSync(mlKemKeyPath(profile));
 }
 
-/** The profile's ML-KEM key file, checked: undefined when hybrid is off (no
- * file). A file that is too open, malformed, or holds a key that fails the
- * FIPS 203 check is a configuration error, in fixed words that never quote the
- * file. Returns the decoded current key and the retired keys still in their
- * window. */
-export function readMlKemKeyFile(
-	profile: string,
-	options?: { allowInsecurePerms?: boolean },
-): { file: MlKemKeyFile; secretKey: Uint8Array; retired: Uint8Array[] } | undefined {
-	const path = mlKemKeyPath(profile);
-	if (!existsSync(path)) {
-		return undefined;
-	}
-	if (!options?.allowInsecurePerms && isTooPermissive(path)) {
-		throw new AgxCliError(
-			`${path} is readable by other users and holds your ML-KEM secret key.`,
-			{ exitCode: EXIT.config, remediation: `chmod 600 ${path}\n  (or run: agx doctor --fix-perms)` },
-		);
-	}
-	const invalid = () =>
-		configError(
-			`${path} is not a valid agx ML-KEM key file.`,
-			`Move it aside and make a new key (messages sealed to the old key can no longer be read): mv ${path} ${path}.bak && agx identity hybrid-key`,
-		);
+export interface DecodedMlKemKeyFile {
+	file: MlKemKeyFile;
+	secretKey: Uint8Array;
+	retired: Uint8Array[];
+}
+
+function invalidKeyFileError(path: string): AgxCliError {
+	return configError(
+		`${path} is not a valid agx ML-KEM key file.`,
+		`Move it aside and make a new key (messages sealed to the old key can no longer be read): mv ${path} ${path}.bak && agx identity hybrid-key`,
+	);
+}
+
+/** The key file's text, checked. Anything wrong with it is a configuration
+ * error in fixed words that never quote the file. */
+function decodeMlKemKeyFile(path: string, text: string): DecodedMlKemKeyFile {
+	const invalid = () => invalidKeyFileError(path);
 	let raw: unknown;
 	try {
-		raw = JSON.parse(readFileSync(path, "utf8"));
+		raw = JSON.parse(text);
 	} catch {
 		throw invalid();
 	}
@@ -184,9 +177,9 @@ export function readMlKemKeyFile(
 	if (!parsed.success) {
 		throw invalid();
 	}
-	const decode = (text: string): Uint8Array => {
-		const key = new Uint8Array(Buffer.from(text, "base64"));
-		if (Buffer.from(key).toString("base64") !== text) {
+	const decode = (key64: string): Uint8Array => {
+		const key = new Uint8Array(Buffer.from(key64, "base64"));
+		if (Buffer.from(key).toString("base64") !== key64) {
 			throw invalid();
 		}
 		try {
@@ -201,6 +194,104 @@ export function readMlKemKeyFile(
 		secretKey: decode(parsed.data.secretKey),
 		retired: liveRetired(parsed.data.retired).map((r) => decode(r.secretKey)),
 	};
+}
+
+/** The profile's ML-KEM key file, checked: undefined when hybrid is off (no
+ * file). A file that is too open, malformed, or holds a key that fails the
+ * FIPS 203 check is a configuration error, in fixed words that never quote the
+ * file. Returns the decoded current key and the retired keys still in their
+ * window. */
+export function readMlKemKeyFile(
+	profile: string,
+	options?: { allowInsecurePerms?: boolean },
+): DecodedMlKemKeyFile | undefined {
+	const path = mlKemKeyPath(profile);
+	if (!existsSync(path)) {
+		return undefined;
+	}
+	if (!options?.allowInsecurePerms && isTooPermissive(path)) {
+		throw new AgxCliError(
+			`${path} is readable by other users and holds your ML-KEM secret key.`,
+			{ exitCode: EXIT.config, remediation: `chmod 600 ${path}\n  (or run: agx doctor --fix-perms)` },
+		);
+	}
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch {
+		throw invalidKeyFileError(path);
+	}
+	return decodeMlKemKeyFile(path, text);
+}
+
+/** What the key file was when a command read it, for `changeMlKemKeyFile`. */
+export interface MlKemKeyFileState {
+	/** "absent", "unreadable", or the SHA-256 of the exact bytes that were read. */
+	digest: string;
+	/** The checked contents. Undefined when the file is absent or broken. */
+	read: DecodedMlKemKeyFile | undefined;
+	/** True when the file is there but cannot be read or does not check out. */
+	broken: boolean;
+}
+
+function keyFileDigest(path: string): { bytes?: Buffer; digest: string } {
+	try {
+		const bytes = readFileSync(path);
+		return { bytes, digest: createHash("sha256").update(bytes).digest("hex") };
+	} catch (error) {
+		return { digest: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
+	}
+}
+
+/** The key file as `agx identity hybrid-key rotate` and `revoke` need it: with
+ * a digest of the exact bytes the answer came from, and a file that cannot be
+ * read or does not check out reported as broken rather than thrown, so that the
+ * caller says what to do about it. File permissions are not looked at: those
+ * commands write the file again, which makes it private. */
+export function inspectMlKemKeyFile(profile: string): MlKemKeyFileState {
+	const path = mlKemKeyPath(profile);
+	const { bytes, digest } = keyFileDigest(path);
+	if (!bytes) {
+		return { digest, read: undefined, broken: digest !== "absent" };
+	}
+	try {
+		return { digest, read: decodeMlKemKeyFile(path, bytes.toString("utf8")), broken: false };
+	} catch {
+		return { digest, read: undefined, broken: true };
+	}
+}
+
+/**
+ * Change the key file as a read, a change and a write, without undoing a change
+ * another run made in between. `plan` is given what was read and returns the
+ * file to write and what the caller wants to report (or throws, to refuse).
+ * Just before the rename the file is read again and compared with what `plan`
+ * was given: when another run changed it, nothing is renamed, and `plan` is run
+ * again on what is there now. When it changed a second time the command stops
+ * (exit 3) and writes nothing. There is no lock, so a narrow window is left
+ * between that last comparison and the rename: a change made inside it is still
+ * overwritten.
+ */
+export function changeMlKemKeyFile<T>(
+	profile: string,
+	again: string,
+	plan: (state: MlKemKeyFileState) => { file: MlKemKeyFile; result: T },
+): T {
+	const path = mlKemKeyPath(profile);
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const state = inspectMlKemKeyFile(profile);
+		const { file, result } = plan(state);
+		const written = writePrivateJson(path, file, {
+			beforeRename: () => keyFileDigest(path).digest === state.digest,
+		});
+		if (written) {
+			return result;
+		}
+	}
+	throw configError(
+		"The ML-KEM key file changed while this ran, so nothing was written.",
+		`Run it again:  ${again}`,
+	);
 }
 
 /**
