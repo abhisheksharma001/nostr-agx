@@ -1,0 +1,152 @@
+import { AgxClient, AgxPublishRefusedError } from "@nostr-agx/core";
+import {
+	configureWebSocket,
+	generateKeypair,
+	generateMlKemKeyPair,
+	HYBRID_SCHEME,
+	localSigner,
+	NostrTransport,
+	type NostrEvent,
+} from "@nostr-agx/nostr";
+import { nip44 } from "nostr-tools";
+import WebSocket from "ws";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type RunningRelay, startRelay } from "../relay/server.js";
+
+// NOS-31 part B end to end: real agents (AgxClient over NostrTransport) on an
+// in-process relay on a free loopback port. Two hybrid agents exchange a task
+// and its result over nip44+mlkem768; a hybrid agent and a legacy one still
+// talk over nip44; and a sender that saw a peer advertise hybrid refuses to
+// send once the peer's card is gone, instead of falling back to nip44.
+
+beforeAll(() => {
+	configureWebSocket(WebSocket);
+});
+
+let relay: RunningRelay;
+const running: { stop(): Promise<void> }[] = [];
+
+beforeEach(async () => {
+	relay = await startRelay({ port: 0 });
+});
+
+afterEach(async () => {
+	for (const r of running.splice(0)) {
+		await r.stop().catch(() => undefined);
+	}
+	await relay.close();
+	vi.useRealTimers();
+});
+
+const url = () => `ws://127.0.0.1:${relay.port}`;
+
+interface Agent {
+	secretKey: Uint8Array;
+	publicKey: string;
+	mlKem?: Uint8Array;
+	transport: NostrTransport;
+}
+
+async function agent(hybrid: boolean): Promise<Agent> {
+	const { secretKey, publicKey } = generateKeypair();
+	const mlKem = hybrid ? generateMlKemKeyPair().secretKey : undefined;
+	const transport = await NostrTransport.create({
+		signer: localSigner(secretKey),
+		relays: [url()],
+		ws: WebSocket,
+		...(mlKem ? { mlKem: { secretKey: mlKem } } : {}),
+	});
+	return { secretKey, publicKey, mlKem, transport };
+}
+
+async function client(a: Agent): Promise<AgxClient> {
+	const c = new AgxClient({
+		transport: a.transport,
+		authorize: "accept-all",
+		startCursor: Math.floor(Date.now() / 1000),
+	});
+	running.push(c);
+	return c;
+}
+
+/** The seal content of every gift wrap on the relay addressed to `to`. */
+function sealsTo(to: Agent): string[] {
+	return relay
+		.events()
+		.map((e) => e as unknown as NostrEvent)
+		.filter((e) => e.kind === 1059 && e.tags.some((t) => t[0] === "p" && t[1] === to.publicKey))
+		.map((wrap) => {
+			const seal = JSON.parse(
+				nip44.decrypt(wrap.content, nip44.getConversationKey(to.secretKey, wrap.pubkey)),
+			) as NostrEvent;
+			return seal.content;
+		});
+}
+
+const isHybrid = (content: string) => content.startsWith(`${HYBRID_SCHEME}:`);
+
+async function exchange(requesterHybrid: boolean, responderHybrid: boolean) {
+	const requester = await agent(requesterHybrid);
+	const responder = await agent(responderHybrid);
+	const server = await client(responder);
+	server.handle("echo.upper", (task) => ({
+		upper: String((task.payload as { text: string }).text).toUpperCase(),
+	}));
+	await server.start({ pollIntervalMs: 200, advertise: true });
+	const caller = await client(requester);
+	await caller.start({ pollIntervalMs: 200, advertise: true });
+	const result = await caller.request(responder.publicKey, "echo.upper", { text: "post-quantum" }, {
+		timeoutMs: 20_000,
+	});
+	return { requester, responder, result };
+}
+
+describe("hybrid on a real relay", () => {
+	it("two hybrid agents exchange a task and its result over nip44+mlkem768", async () => {
+		const { requester, responder, result } = await exchange(true, true);
+		expect(result).toEqual({ upper: "POST-QUANTUM" });
+		const toResponder = sealsTo(responder);
+		const toRequester = sealsTo(requester);
+		expect(toResponder.length).toBeGreaterThan(0);
+		expect(toRequester.length).toBeGreaterThan(0);
+		// Every wrap between them, receipts included, carries the hybrid seal.
+		expect(toResponder.every(isHybrid)).toBe(true);
+		expect(toRequester.every(isHybrid)).toBe(true);
+	}, 30_000);
+
+	it("a hybrid requester and a legacy responder still talk, over nip44", async () => {
+		const { requester, responder, result } = await exchange(true, false);
+		expect(result).toEqual({ upper: "POST-QUANTUM" });
+		expect(sealsTo(responder).some(isHybrid)).toBe(false);
+		// The legacy agent has no ML-KEM key, so it sends nip44 to anyone.
+		expect(sealsTo(requester).some(isHybrid)).toBe(false);
+	}, 30_000);
+
+	it("a legacy requester and a hybrid responder still talk, over nip44", async () => {
+		const { requester, responder, result } = await exchange(false, true);
+		expect(result).toEqual({ upper: "POST-QUANTUM" });
+		expect(sealsTo(responder).some(isHybrid)).toBe(false);
+		expect(sealsTo(requester).some(isHybrid)).toBe(false);
+	}, 30_000);
+
+	it("refuses, rather than falls back to nip44, once a peer seen with hybrid hides its card", async () => {
+		const { requester, responder } = await exchange(true, true);
+		// The relay now serves nothing about the responder (as a relay hiding
+		// its card would), and the 10-minute card cache has run out: only the
+		// clock moves, timers stay real.
+		relay.clear();
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+
+		const direct = await requester.transport.publishMessage(responder.publicKey, { text: "hello?" });
+		expect(direct).toMatchObject({ ok: false, total: 0, code: "no_common_encryption" });
+		expect(direct.errors[0]).toMatch(/nip44\+mlkem768/);
+
+		const caller = await client(requester);
+		await expect(
+			caller.request(responder.publicKey, "echo.upper", { text: "x" }, { timeoutMs: 5_000 }),
+		).rejects.toBeInstanceOf(AgxPublishRefusedError);
+		// Nothing was put on the relay for the responder.
+		expect(sealsTo(responder)).toEqual([]);
+	}, 30_000);
+});
