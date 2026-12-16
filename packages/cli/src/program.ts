@@ -333,8 +333,13 @@ export function buildProgram(): Command {
 	hybridKey
 		.command("revoke [fingerprint]")
 		.description(
-			"destroy one retired key now, by its fingerprint (messages still sealed to it can no longer be opened)",
+			"destroy a key now: one retired key by its fingerprint, or the current one with --current --yes (messages sealed to it can no longer be opened)",
 		)
+		.option(
+			"--current",
+			"destroy the current key and make a new one at once; the old one is not kept",
+		)
+		.option("--yes", "confirm --current: it cannot be undone")
 		.action((fingerprint, options) =>
 			identityHybridKeyRevokeCommand(fingerprint, withGlobals(options)),
 		);

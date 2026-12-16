@@ -17,6 +17,7 @@ import {
 	createIdentity,
 	createMlKemKey,
 	createMlKemKeyFile,
+	createMlKemKeyFileDestroying,
 	type MlKemKeyFile,
 	readMlKemKeyFile,
 	replaceMlKemKeyForNewIdentity,
@@ -45,6 +46,7 @@ export interface IdentityOptions {
 	profile?: string;
 	force?: boolean;
 	yes?: boolean;
+	current?: boolean;
 	hex?: boolean;
 	nsec?: boolean;
 	stdin?: boolean;
@@ -159,22 +161,38 @@ export function identityHybridKeyListCommand(options: IdentityOptions): void {
 const FINGERPRINT_TEXT = /^[0-9a-f]{16}$/;
 
 /**
- * `agx identity hybrid-key revoke <fingerprint>`: destroy ONE retired key now.
- * The file is rewritten without it (the same atomic write as any other change)
- * and every other key stays as it was. The current key is refused: it has its
- * own command. A file that other users can read is still handled, since
- * rewriting it makes it private again. The argument is never repeated unless it
- * is a well-formed fingerprint, because a secret key may have been pasted there.
+ * `agx identity hybrid-key revoke <fingerprint> | --current --yes`: destroy a
+ * key now, as an API key is revoked.
+ *
+ * With a fingerprint it destroys ONE retired key: the file is rewritten without
+ * it (the same atomic write as any other change) and every other key stays as it
+ * was. The current key's fingerprint is refused: it has `--current`, which makes
+ * a new current key and destroys the old one at once, not kept as retired. That
+ * cannot be undone, so it needs `--yes`. Neither turns hybrid off.
+ *
+ * A file that other users can read is still handled, since rewriting it makes it
+ * private again. The argument is never repeated unless it is a well-formed
+ * fingerprint, because a secret key may have been pasted there.
  */
 export function identityHybridKeyRevokeCommand(
 	fingerprintArg: string | undefined,
 	options: IdentityOptions,
 ): void {
 	const profileName = resolveProfileName(options.profile);
+	if (options.current) {
+		if (fingerprintArg !== undefined) {
+			throw usageError(
+				"Give a key's fingerprint or --current, not both.",
+				"A retired key:   agx identity hybrid-key revoke <fingerprint>\n  The current key: agx identity hybrid-key revoke --current --yes",
+			);
+		}
+		revokeCurrentMlKemKey(profileName, options);
+		return;
+	}
 	if (fingerprintArg === undefined) {
 		throw usageError(
 			"Say which key to revoke.",
-			"A retired key, by the fingerprint that `list` shows:\n    agx identity hybrid-key revoke <fingerprint>\n  The fingerprints:\n    agx identity hybrid-key list",
+			"A retired key, by the fingerprint that `list` shows:\n    agx identity hybrid-key revoke <fingerprint>\n  The current key:\n    agx identity hybrid-key revoke --current --yes\n  The fingerprints:\n    agx identity hybrid-key list",
 		);
 	}
 	const fingerprint = fingerprintArg.trim().toLowerCase();
@@ -213,6 +231,66 @@ export function identityHybridKeyRevokeCommand(
 		current,
 		retired: (next.retired ?? []).map((r) => storedMlKemFingerprint(r.secretKey)),
 	});
+}
+
+/** `revoke --current --yes`. A key file that cannot be read is replaced too:
+ * destroying the key is the point, and what it held cannot be recovered. */
+function revokeCurrentMlKemKey(profileName: string, options: IdentityOptions): void {
+	let read: ReturnType<typeof readMlKemKeyFile>;
+	let unreadable = false;
+	try {
+		read = readMlKemKeyFile(profileName, { allowInsecurePerms: true });
+	} catch {
+		unreadable = true;
+	}
+	if (!read && !unreadable) {
+		throw hybridIsOffError(profileName, "revoke");
+	}
+	if (!options.yes) {
+		throw usageError(
+			"This destroys the current ML-KEM key now. Messages already sent to it, and messages from peers who have not yet seen the new key, will be unreadable.",
+			"Hybrid stays on: a new key is made at once and the old one is not kept.\n  To go ahead:\n    agx identity hybrid-key revoke --current --yes\n  To replace the key and keep the old one for 31 days instead:\n    agx identity hybrid-key rotate",
+		);
+	}
+	const file = createMlKemKeyFileDestroying(read?.file);
+	saveMlKemKey(profileName, file);
+	const destroyed = read ? mlKemFingerprint(read.secretKey) : null;
+	const now = storedMlKemFingerprint(file.secretKey) as string;
+	heading("hybrid key replaced");
+	kv("profile", profileName);
+	kv("scheme", HYBRID_ENCRYPTION);
+	kv("destroyed", destroyed ?? "(the old key file could not be read)");
+	kv("new key", now);
+	kv("file", mlKemKeyPath(profileName));
+	say("");
+	warn(
+		"The old key is destroyed and was not kept. Messages already sent to it, and messages from peers who have not yet seen the new key, can no longer be opened.",
+	);
+	if (unreadable) {
+		warn("The old key file could not be read, so it was replaced as it stood.");
+	}
+	tellHowPeersGetTheNewKey();
+	json({
+		revoked: destroyed,
+		current: now,
+		retired: (file.retired ?? []).map((r) => storedMlKemFingerprint(r.secretKey)),
+	});
+}
+
+/** After the current key changed. When the card is published: `serve` does it
+ * once, in `client.start`, and only with --advertise; the gateway at start and
+ * when its advertising subscriptions change. A running process keeps the key it
+ * loaded at start. */
+function tellHowPeersGetTheNewKey(): void {
+	info(
+		"The new public key reaches peers in every hybrid message this agent sends from now on, and in the Agent Card.",
+	);
+	info(
+		"`agx serve --advertise` publishes the card once, when it starts. `agx gateway` publishes it when it starts, if a subscription advertises, and when those change.",
+	);
+	info(
+		"A running `agx serve` or `agx gateway` still uses the key it loaded when it started: restart it.",
+	);
 }
 
 function hybridIsOffError(profileName: string, verb: string): AgxCliError {

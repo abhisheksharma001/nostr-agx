@@ -125,6 +125,14 @@ export function createMlKemKeyFile(replacing?: MlKemKeyFile): MlKemKeyFile {
 	};
 }
 
+/** A key file for `agx identity hybrid-key revoke --current`: a new current key,
+ * and the key it replaces destroyed, not kept as a retired key. The retired keys
+ * already in `file` stay as they are. */
+export function createMlKemKeyFileDestroying(file?: MlKemKeyFile): MlKemKeyFile {
+	const fresh = createMlKemKeyFile();
+	return file?.retired?.length ? { ...fresh, retired: file.retired } : fresh;
+}
+
 export function saveMlKemKey(profile: string, file: MlKemKeyFile): void {
 	writePrivateJson(mlKemKeyPath(profile), file);
 }
