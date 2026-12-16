@@ -145,11 +145,16 @@ The record of sightings **SHOULD** outlive the process. Reference: `HybridSeenSt
 `profiles/<name>/hybrid-seen.json` (0600; refused when other users can read it), merged with what is
 on disk on every write under a lock file. A store is capped (reference 10,000 peers); a full store
 refuses new peers and **MUST NOT** evict one, since forgetting a peer is a downgrade; past the cap, a
-new peer has first-contact protection only.
+new peer has first-contact protection only. The one exception is the answered tier below.
 
 What is saved. Anyone can send a hybrid seal from a fresh key, so inbound sightings are not saved
 as they arrive, or strangers could fill the store. The store holds card sightings, and an inbound
-sighting once the agent sends (or replies) to that peer. Other inbound sightings are kept in memory
+sighting once the agent sends (or replies) to that peer. A peer saved only because the agent answered
+its hybrid message (a reply or receipt, with no card sighting) goes in a separate tier, capped
+(reference 10,000) and dropping the oldest when full, so answering strangers cannot fill the store;
+dropping one only returns that peer to first-contact protection, which it would have without the
+entry. Card sightings are never evicted, and a peer whose card is seen moves to the kept tier (reference:
+`record(peer, t, { answered: true })`; the CLI file's `answered` map). Other inbound sightings are kept in memory
 only, in a bounded list that drops the oldest (reference 4,096 peers); they protect replies made in
 the same process. Every saved sighting is also kept in memory, so a store that is full or fails to
 save still protects the process that saw it. A store that cannot be read is a refusal
@@ -170,10 +175,16 @@ Limits of this rule:
 - A library host that supplies no persistent store keeps sightings in memory, for the life of the
   process. A CLI write that cannot take the lock within its timeout is not saved (it is logged and
   kept in memory); it is saved again on the next card read or send to that peer.
-- The cap can still be filled by peers the agent sends to: an agent that answers any peer (for
-  example `authorize: "accept-all"`) lets anyone fill it with requests from fresh keys, since each
-  answer (result or receipt) saves the peer. A denied request gets no answer and saves nothing;
-  inbound seals alone save nothing. Past the cap, new peers have first-contact protection only.
+- The CLI lock wait is synchronous: under contention a write blocks the whole process, `agx serve`
+  included, for up to the 2 s timeout. The lock holds a random token and is released only while it
+  still holds that token; a lock older than 10 s (its holder died, or stalled that long) is taken
+  over by renaming it aside and checking it is the one seen. A holder that stalls past 10 s can then
+  overlap with the next writer, and one of the two writes may be lost (never torn: each write renames
+  a whole file); a lost sighting is saved again on the next card read or send.
+- An agent that answers any peer (for example `authorize: "accept-all"`) lets anyone fill the
+  answered tier with requests from fresh keys; that pushes out older answered peers (back to
+  first-contact protection), never card sightings. A denied request gets no answer and saves nothing;
+  inbound seals alone save nothing.
 - An inbound sighting of a peer this agent has not sent to does not outlive the process, and the
   in-memory list drops the oldest when strangers flood it; such a peer, if its card is then hidden,
   has first-contact protection only.
@@ -269,14 +280,18 @@ below q = 3,329). A tag that fails, or more than one such tag, is ignored and lo
 still delivered. The tag in a `nip44` seal is ignored.
 
 Which key a reply uses: the peer's newest signed word wins. The message's time is its rumor's
-`created_at`, or now if that is later; the card's is its `created_at` as signed. A message newer than
-the card, or with no card, is answered by `nip44+mlkem768` to the message's key. A card at least as
-new as the message decides as before: its key if it lists hybrid, and a card that no longer lists
-hybrid allows `nip44` (the no-downgrade rule) and drops the learned key. A key is replaced only by one
-from a newer message, so a relay replaying an older message cannot roll it back. A learned key is
-kept like an inbound sighting ("What is saved"): in memory until the agent sends or replies to that
-peer, then saved with the sighting (reference CLI: in `hybrid-seen.json`, with the same lock and
-permissions).
+`created_at`, or now, if the rumor's time is later than now; the card's is its `created_at` as
+signed. A message newer than the card, or with no card, is answered by `nip44+mlkem768` to the
+message's key. A card at least as new as the message decides as before: its key if it lists hybrid,
+and a card that no longer lists hybrid allows `nip44` (the no-downgrade rule) and drops the learned
+key. A key is replaced only by one from a newer message, so once a newer key is known (in memory or
+saved), a relay replaying an older message cannot roll it back. A process that knows no key for the
+peer and holds no card (for example a fresh process that never answered it) takes the key from a
+replayed message still within its expiry and not yet in the seen list, and answers to that older
+key. The reply stays confidential: the classical wrap still protects it, and the peer keeps its old
+ML-KEM keys for opening. A learned key is kept like an inbound sighting ("What is saved"): in memory
+until the agent sends or replies to that peer, then saved with the sighting (reference CLI: in
+`hybrid-seen.json`, with the same lock and permissions).
 
 Not a NIP-59 seal. On this path the kind-`13` content is not a NIP-44 payload, so a generic NIP-59
 reader cannot open it: it is an AGX extension, used only with a peer that advertised it. Only the
