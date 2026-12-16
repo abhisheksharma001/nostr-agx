@@ -253,17 +253,6 @@ export function __resetHybridSeenForTests(): void {
 	memorySightings.clear();
 }
 
-/** Drops every cached copy of `pubkey`'s card, whichever identity or relay set
- * cached it (a key ends with the peer's pubkey; see `peerRelayCacheKey`). Used
- * when we publish a new card for `pubkey` ourselves. */
-function forgetCachedCardsOf(pubkey: string): void {
-	for (const key of [...peerCardCache.keys()]) {
-		if (key.endsWith(`|${pubkey}`)) {
-			peerCardCache.delete(key);
-		}
-	}
-}
-
 /** Test-only: clears the module-scoped caches between test cases. */
 export function __resetPeerRelayCacheForTests(): void {
 	peerRelayCache.clear();
@@ -485,19 +474,27 @@ export class NostrTransport implements AgxTransport {
 
 	/** Resolve a peer's Agent Card, memoized for {@link PEER_CACHE_TTL_MS}. The
 	 * cache is module-scoped and keyed like {@link peerRelayCache}, so it survives
-	 * a fresh transport and is not shared between identities or relay sets. */
+	 * a fresh transport and is not shared between identities or relay sets.
+	 *
+	 * Our own card is never cached: it can be replaced behind this process's
+	 * back (a lookup under way while we publish, or another process advertising),
+	 * so a stored copy can be wrong at once. Reading it is rare and never on the
+	 * send path, so it is looked up every time. */
 	private async cachedPeerCard(
 		pubkey: string,
 	): Promise<AgxResolvedPeer["card"]> {
 		return (await this.cachedPeerLookup(pubkey)).card;
 	}
 
-	/** The card and, read on their own, its encryption fields. */
+	/** The card and, read on their own, its encryption fields. Like
+	 * {@link cachedPeerCard}, our own card (and its encryption view) is never
+	 * cached: it is looked up every time. */
 	private async cachedPeerLookup(
 		pubkey: string,
 	): Promise<{ card: AgxResolvedPeer["card"]; encryption: PeerEncryption | null }> {
+		const own = pubkey === this.publicKey;
 		const key = this.peerRelayCacheKey(pubkey);
-		const hit = peerCardCache.get(key);
+		const hit = own ? undefined : peerCardCache.get(key);
 		if (hit && hit.expires > Date.now()) {
 			return hit.value;
 		}
@@ -535,7 +532,7 @@ export class NostrTransport implements AgxTransport {
 		const answeredNoCard =
 			status?.reachable === true &&
 			(this.#mlKemSecretKeys.length === 0 || status.complete !== false);
-		if (found || answeredNoCard) {
+		if (!own && (found || answeredNoCard)) {
 			evictExpired(peerCardCache);
 			peerCardCache.set(key, {
 				value,
@@ -1510,11 +1507,6 @@ export class NostrTransport implements AgxTransport {
 			this.signer,
 			this.ws,
 		);
-		// The card cache outlives a transport, so whatever any transport cached of
-		// OUR card is older than the one just published. A reader of its own card
-		// (the gateway reads it at start, to see what `agx serve --advertise` left)
-		// must not be handed that copy.
-		forgetCachedCardsOf(this.publicKey);
 		const b = await publishToRelays(
 			this.relays,
 			await signRelayListEvent(this.signer, this.relays, now),

@@ -120,6 +120,19 @@ on; callers show their own words for it and never the card's:
   shortening the message.
 - The gateway answers HTTP 409 with the error code `no_common_encryption`.
 
+Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` exists:
+
+- A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
+  relays can hold that sender to `nip44`. Addressed in part: once a sender with hybrid on has seen a
+  peer use hybrid, a hidden card no longer lets it send `nip44` ("No downgrade after hybrid was seen",
+  below). First contact is still trust on first use.
+- A card that is unreadable in any other field was dropped whole, so it read as legacy even when it
+  carried an `encryption` list. Addressed: the encryption fields are read on their own (below).
+- The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
+  card sits elsewhere reads as legacy. Still open.
+- Receipts (`3839`) were not covered and travelled as `nip44`. Addressed for an agent with hybrid on:
+  its receipts are negotiated like messages. An agent with hybrid off still sends them as `nip44`.
+
 No downgrade after hybrid was seen. A sender with hybrid on **MUST NOT** send a scheme other than
 `nip44+mlkem768` to a peer once it has seen that peer use hybrid, unless the card it reads now is
 **newer** (a greater `created_at`) than the newest sighting and no longer lists it: a peer withdraws
