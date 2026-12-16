@@ -158,6 +158,54 @@ export function identityHybridKeyListCommand(options: IdentityOptions): void {
 	});
 }
 
+/**
+ * `agx identity hybrid-key rotate`: what `hybrid-key --force` does, under the
+ * name for what it is for: a new key, and the old one kept as the newest retired
+ * key (see `createMlKemKeyFile`) so wraps already sealed to it still open, until
+ * `revoke` destroys it or its 31 days end. With no key it stops: hybrid is not
+ * turned on as a side effect.
+ */
+export function identityHybridKeyRotateCommand(options: IdentityOptions): void {
+	const profileName = resolveProfileName(options.profile);
+	const { read, unreadable } = readKeyToReplace(profileName, "rotate");
+	saveMlKemKey(profileName, createMlKemKeyFile(read?.file));
+	// Read back through the loader, so what is reported is what will be used.
+	const secretKey = loadMlKemSecretKey(profileName) as Uint8Array;
+	const publicKeySha256 = createHash("sha256")
+		.update(mlKemPublicKeyFromSecretKey(secretKey))
+		.digest("hex");
+	const listing = listMlKemKeys(profileName);
+	// The key just replaced is the newest retired one, when there was one to keep.
+	const kept = read ? listing?.retired[0] : undefined;
+	const fingerprint = mlKemFingerprint(secretKey);
+	heading("hybrid key rotated");
+	kv("profile", profileName);
+	kv("scheme", HYBRID_ENCRYPTION);
+	kv("public key sha256", publicKeySha256);
+	kv("new key", fingerprint);
+	if (kept) {
+		kv("old key", `${kept.fingerprint} (kept until ${kept.expiresAt})`);
+	}
+	kv("file", mlKemKeyPath(profileName));
+	say("");
+	if (kept) {
+		info(
+			`The old key is kept for 31 days, to open messages already sealed to it. To destroy it sooner:\n    agx identity hybrid-key revoke ${kept.fingerprint}`,
+		);
+	}
+	if (unreadable) {
+		warn("The old key file could not be read, so no old key is kept.");
+	}
+	tellHowPeersGetTheNewKey();
+	json({
+		scheme: HYBRID_ENCRYPTION,
+		publicKeySha256,
+		current: fingerprint,
+		retired: (listing?.retired ?? []).map((r) => r.fingerprint),
+		file: mlKemKeyPath(profileName),
+	});
+}
+
 const FINGERPRINT_TEXT = /^[0-9a-f]{16}$/;
 
 /**
@@ -233,19 +281,30 @@ export function identityHybridKeyRevokeCommand(
 	});
 }
 
-/** `revoke --current --yes`. A key file that cannot be read is replaced too:
- * destroying the key is the point, and what it held cannot be recovered. */
-function revokeCurrentMlKemKey(profileName: string, options: IdentityOptions): void {
+/** The key file that is about to be replaced. Throws when the profile has none
+ * (hybrid is off: replacing a key never turns it on). A file that is there but
+ * cannot be read comes back with `read` undefined and `unreadable` true: it is
+ * replaced all the same, and nothing in it is kept. */
+function readKeyToReplace(
+	profileName: string,
+	verb: string,
+): { read: ReturnType<typeof readMlKemKeyFile>; unreadable: boolean } {
 	let read: ReturnType<typeof readMlKemKeyFile>;
-	let unreadable = false;
 	try {
 		read = readMlKemKeyFile(profileName, { allowInsecurePerms: true });
 	} catch {
-		unreadable = true;
+		return { read: undefined, unreadable: true };
 	}
-	if (!read && !unreadable) {
-		throw hybridIsOffError(profileName, "revoke");
+	if (!read) {
+		throw hybridIsOffError(profileName, verb);
 	}
+	return { read, unreadable: false };
+}
+
+/** `revoke --current --yes`. A key file that cannot be read is replaced too:
+ * destroying the key is the point, and what it held cannot be recovered. */
+function revokeCurrentMlKemKey(profileName: string, options: IdentityOptions): void {
+	const { read, unreadable } = readKeyToReplace(profileName, "revoke");
 	if (!options.yes) {
 		throw usageError(
 			"This destroys the current ML-KEM key now. Messages already sent to it, and messages from peers who have not yet seen the new key, will be unreadable.",

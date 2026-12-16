@@ -23,6 +23,7 @@ import {
 	identityHybridKeyCommand,
 	identityHybridKeyListCommand,
 	identityHybridKeyRevokeCommand,
+	identityHybridKeyRotateCommand,
 	identityImportCommand,
 	identityNewCommand,
 	identityShowCommand,
@@ -330,6 +331,12 @@ export function buildProgram(): Command {
 		.command("list")
 		.description("list the current key and the retired ones by fingerprint (never the keys)")
 		.action((options) => identityHybridKeyListCommand(withGlobals(options)));
+	hybridKey
+		.command("rotate")
+		.description(
+			"make a new key and keep the old one for 31 days, to open messages already sealed to it (what --force does)",
+		)
+		.action((options) => identityHybridKeyRotateCommand(withGlobals(options)));
 	hybridKey
 		.command("revoke [fingerprint]")
 		.description(
