@@ -17,6 +17,8 @@ type View = {
 } | null;
 let view: View = null;
 let reachable = true;
+/** Whether every relay asked answered; undefined: the field is left out. */
+let complete: boolean | undefined;
 const listenEvents = vi.fn(
 	async (..._args: unknown[]): Promise<
 		Array<{ close(): void; relay: { close(): void } }>
@@ -39,6 +41,7 @@ vi.mock("./discovery", async (importOriginal) => ({
 		card: await resolvePeerCard(...args),
 		reachable,
 		encryption: view,
+		...(complete === undefined ? {} : { complete }),
 	}),
 }));
 
@@ -52,6 +55,7 @@ import { HYBRID_ENCRYPTION } from "./encryption";
 import { signMessageEvent } from "./events";
 import { unwrapRumor } from "./giftwrap";
 import { generateMlKemKeyPair, HYBRID_SCHEME } from "./hybrid";
+import { createMemoryHybridSeenStore, type HybridSeenStore } from "./hybrid-seen";
 import {
 	__resetHybridSeenForTests,
 	__resetPeerRelayCacheForTests,
@@ -81,13 +85,27 @@ function countingSigner(secret = generateSecretKey()) {
 	return { signer, calls, secret };
 }
 
-async function setup(opts: { hybrid?: boolean; secret?: Uint8Array; logger?: { warn: (...a: unknown[]) => void } } = {}) {
+async function setup(
+	opts: {
+		hybrid?: boolean;
+		secret?: Uint8Array;
+		logger?: { warn: (...a: unknown[]) => void };
+		seenStore?: HybridSeenStore;
+	} = {},
+) {
 	const { signer, calls, secret } = countingSigner(opts.secret);
 	const transport = await NostrTransport.create({
 		signer,
 		relays: ["wss://ours.example"],
 		logger: opts.logger,
-		...(opts.hybrid ? { mlKem: { secretKey: ourKem.secretKey } } : {}),
+		...(opts.hybrid
+			? {
+					mlKem: {
+						secretKey: ourKem.secretKey,
+						...(opts.seenStore ? { seenStore: opts.seenStore } : {}),
+					},
+				}
+			: {}),
 	});
 	return { transport, calls, secret };
 }
@@ -125,6 +143,7 @@ beforeEach(() => {
 	vi.clearAllMocks();
 	view = null;
 	reachable = true;
+	complete = undefined;
 	resolvePeerCard.mockResolvedValue(null);
 	pollInbox.mockResolvedValue({ events: [], complete: true });
 	publishToRelays.mockImplementation(async (targets: string[]) => ({
@@ -417,5 +436,197 @@ describe("polling a hybrid seal", () => {
 		const opts = listenEvents.mock.calls[0]?.[2] as { mlKemSecretKeys?: Uint8Array[] };
 		expect(opts.mlKemSecretKeys).toEqual([ourKem.secretKey]);
 		await transport.stop();
+	});
+});
+
+describe("fix round 1 (review M1): the sighting record outlives the process", () => {
+	it("a fresh transport given the same store refuses nip44 to a peer the first one saw", async () => {
+		const store = createMemoryHybridSeenStore();
+		view = hybridCard(1_000);
+		const first = await setup({ hybrid: true, seenStore: store });
+		expect((await first.transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+		// A new process: the module memory and the card cache are gone, the store is not.
+		__resetHybridSeenForTests();
+		nextWindow();
+		view = null;
+		const second = await setup({ hybrid: true, seenStore: store });
+		const res = await second.transport.publishMessage(PEER, { text: "b" });
+		expect(res).toMatchObject({ ok: false, code: "no_common_encryption" });
+		expect(publishToRelays).toHaveBeenCalledTimes(1);
+	});
+
+	it("reads the store it is given, and clears a peer only for a newer card", async () => {
+		const store = createMemoryHybridSeenStore();
+		store.record(PEER, 5_000);
+		const { transport } = await setup({ hybrid: true, seenStore: store });
+		view = legacyCard(4_000);
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(false);
+		nextWindow();
+		view = legacyCard(6_000);
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		expect(store.get(PEER)).toBeUndefined();
+	});
+
+	it("warns, and still sends hybrid, when the store has no room for a new peer", async () => {
+		const warn = vi.fn();
+		const store = createMemoryHybridSeenStore({ maxPeers: 0 });
+		view = hybridCard(1_000);
+		const { transport } = await setup({ hybrid: true, seenStore: store, logger: { warn } });
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+		expect(warn.mock.calls.some((c) => /full/.test(c[0] as string))).toBe(true);
+	});
+});
+
+describe("fix round 1 (review M2): a peer that sent us hybrid is a peer seen with hybrid", () => {
+	async function hybridFromPeer(recipientSecret: Uint8Array, nowSec = Math.floor(Date.now() / 1000)) {
+		const { event } = await signMessageEvent({
+			signer: localSigner(peerSecret),
+			recipientPubkey: getPublicKey(recipientSecret),
+			text: "pq hello",
+			nowSec,
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: ourKem.publicKey,
+		});
+		return event;
+	}
+
+	it("refuses a nip44 reply when the card of a peer that just sent hybrid is hidden (review T4)", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({ events: [await hybridFromPeer(secret)], complete: true });
+		const { transport } = await setup({ hybrid: true, secret });
+		expect((await transport.poll({ since: 0 })).messages).toHaveLength(1);
+		view = null;
+		const res = await transport.publishMessage(PEER, { text: "reply" });
+		expect(res).toMatchObject({ ok: false, code: "no_common_encryption" });
+		expect(publishToRelays).not.toHaveBeenCalled();
+	});
+
+	it("needs a card newer than that message to send nip44", async () => {
+		const secret = generateSecretKey();
+		const now = Math.floor(Date.now() / 1000);
+		pollInbox.mockResolvedValue({ events: [await hybridFromPeer(secret, now)], complete: true });
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = legacyCard(now - 100);
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(false);
+		nextWindow();
+		view = legacyCard(now + 100);
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(true);
+	});
+
+	it("counts a message dated in the future as sent now", async () => {
+		const secret = generateSecretKey();
+		const now = Math.floor(Date.now() / 1000);
+		pollInbox.mockResolvedValue({
+			events: [await hybridFromPeer(secret, now + 1_000_000)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = legacyCard(now + 600);
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+	});
+
+	it("records a sender the live listener opened a hybrid seal from", async () => {
+		const { transport } = await setup({ hybrid: true });
+		await transport.start();
+		const opts = listenEvents.mock.calls[0]?.[2] as {
+			onHybridOpened?: (from: string, createdAt: number) => void;
+		};
+		opts.onHybridOpened?.(PEER, Math.floor(Date.now() / 1000));
+		await transport.stop();
+		view = null;
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(false);
+	});
+
+	it("logs a store that fails while polling, and still returns the message", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({ events: [await hybridFromPeer(secret)], complete: true });
+		const warn = vi.fn();
+		const broken: HybridSeenStore = {
+			get: () => undefined,
+			record: () => {
+				throw new Error("disk full");
+			},
+			forget: () => undefined,
+		};
+		const { transport } = await setup({ hybrid: true, secret, seenStore: broken, logger: { warn } });
+		const res = await transport.poll({ since: 0 });
+		expect(res.messages).toHaveLength(1);
+		expect(warn.mock.calls.some((c) => /could not record/.test(c[0] as string))).toBe(true);
+	});
+
+	it("words the no-key warning without claiming this agent advertised hybrid", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({ events: [await hybridFromPeer(secret)], complete: true });
+		const warn = vi.fn();
+		const { transport } = await setup({ secret, logger: { warn } });
+		await transport.poll({ since: 0 });
+		const line = warn.mock.calls.map((c) => c[0] as string).find((l) => /mlkem768/.test(l));
+		expect(line).toBeDefined();
+		expect(line).not.toMatch(/advertised/);
+	});
+});
+
+describe("fix round 1 (review m1, m2): what a card lookup leaves behind", () => {
+	it("does not keep a 'no card' answer that not every relay gave, for a peer seen with hybrid (review T1)", async () => {
+		view = hybridCard(1_000);
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		nextWindow();
+		view = null;
+		complete = false;
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
+		view = hybridCard(1_000);
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "c" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+	});
+
+	it("does not keep it on first contact either (review T1b)", async () => {
+		view = null;
+		complete = false;
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		view = hybridCard(1_000);
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+	});
+
+	it("keeps a 'no card' answer every relay gave", async () => {
+		view = null;
+		complete = true;
+		const { transport } = await setup({ hybrid: true });
+		await transport.publishMessage(PEER, { text: "a" });
+		const lookups = resolvePeerCard.mock.calls.length;
+		await transport.publishMessage(PEER, { text: "b" });
+		expect(resolvePeerCard.mock.calls.length).toBe(lookups);
+	});
+
+	it("with hybrid off, keeps it as before", async () => {
+		view = null;
+		complete = false;
+		const { transport } = await setup();
+		await transport.publishMessage(PEER, { text: "a" });
+		const lookups = resolvePeerCard.mock.calls.length;
+		await transport.publishMessage(PEER, { text: "b" });
+		expect(resolvePeerCard.mock.calls.length).toBe(lookups);
+	});
+
+	it("does not let an older hybrid card lower the sighting (review T2)", async () => {
+		view = hybridCard(2_000);
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		nextWindow();
+		view = hybridCard(1_000);
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(true);
+		nextWindow();
+		view = legacyCard(1_500);
+		expect((await transport.publishMessage(PEER, { text: "c" })).ok).toBe(false);
 	});
 });

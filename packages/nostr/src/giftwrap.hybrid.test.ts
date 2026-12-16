@@ -445,3 +445,61 @@ describe("receiving a hybrid seal", () => {
 		expect(b).toEqual({ ok: true, unwrapped: a });
 	});
 });
+
+describe("fix round 1: what an opened seal says, and what is not a seal", () => {
+	it("says which scheme the seal used", async () => {
+		const { signer } = countingSigner(senderSecret);
+		const hybrid = await unwrapRumorDetailed({
+			signer: recipient,
+			event: (await sendHybrid(signer)).event,
+			mlKemSecretKeys: keys,
+		});
+		expect(hybrid.ok && hybrid.unwrapped.scheme).toBe(HYBRID_ENCRYPTION);
+		const legacy = await unwrapRumorDetailed({
+			signer: recipient,
+			event: (
+				await signMessageEvent({ signer, recipientPubkey: RECIPIENT, text: "x", nowSec: NOW })
+			).event,
+			mlKemSecretKeys: keys,
+		});
+		expect(legacy.ok && legacy.unwrapped.scheme).toBe("nip44");
+	});
+
+	it("calls a forged-signature hybrid seal junk, not an unsupported scheme, for an agent with no key (review P3)", async () => {
+		const seal = hybridSeal(rumorFrom(SENDER), senderSecret);
+		const outcome = await unwrapRumorDetailed({
+			signer: recipient,
+			event: rewrap({ ...seal, sig: "0".repeat(128) }),
+		});
+		expect(outcome).toEqual({ ok: false, reason: "unopenable" });
+	});
+
+	it("does not read a sender-signed event of another kind as a seal (review R15)", async () => {
+		const asSeal = hybridSeal(rumorFrom(SENDER), senderSecret);
+		const { id: _id, sig: _sig, pubkey: _pk, ...template } = asSeal;
+		const notASeal = finalizeEvent({ ...template, kind: 1 }, senderSecret);
+		expect(
+			await unwrapRumorDetailed({ signer: recipient, event: rewrap(notASeal), mlKemSecretKeys: keys }),
+		).toEqual({ ok: false, reason: "unopenable" });
+		// The same thing as kind 13 opens: the kind is what made the difference.
+		expect(
+			(await unwrapRumorDetailed({ signer: recipient, event: rewrap(asSeal), mlKemSecretKeys: keys })).ok,
+		).toBe(true);
+	});
+
+	it("reports a signed seal of a later hybrid version as an unsupported scheme to an agent with no key", async () => {
+		const later = finalizeEvent(
+			{
+				kind: SEAL_KIND,
+				created_at: NOW,
+				tags: [],
+				content: "agx-hybrid-nip44-mlkem1024-v2:AAAA:BBBB",
+			},
+			senderSecret,
+		);
+		expect(await unwrapRumorDetailed({ signer: recipient, event: rewrap(later) })).toEqual({
+			ok: false,
+			reason: "unsupported_scheme",
+		});
+	});
+});
