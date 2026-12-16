@@ -1,8 +1,11 @@
+import { randomBytes } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
+	linkSync,
 	openSync,
 	readFileSync,
+	renameSync,
 	statSync,
 	unlinkSync,
 	writeSync,
@@ -10,6 +13,8 @@ import {
 import { dirname } from "node:path";
 import {
 	dropOldestKeys,
+	forgetInTiers,
+	HYBRID_SEEN_MAX_ANSWERED_PEERS,
 	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
@@ -17,6 +22,9 @@ import {
 	type LearnedKey,
 	mlKemPublicKeyToBase64,
 	parseMlKemPublicKeyBase64,
+	recordInTiers,
+	type SightingTiers,
+	sightingInTiers,
 } from "@nostr-agx/nostr";
 import { z } from "zod";
 import { AgxCliError, configError, EXIT } from "./errors.js";
@@ -28,9 +36,12 @@ import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./
  * outlives the process: each `agx send` is a process of its own.
  *
  * File: `{ "version": 1, "peers": { "<hex pubkey>": <unix seconds> },
- * "keys"?: { "<hex pubkey>": { "ek": <base64 ML-KEM-768 key>, "at": <unix
- * seconds> } } }`, written like the other private files (0600, 0700 folder,
- * atomic rename). `keys` holds the newest key each peer sent in a hybrid
+ * "answered"?: { "<hex pubkey>": <unix seconds> }, "keys"?: { "<hex pubkey>":
+ * { "ek": <base64 ML-KEM-768 key>, "at": <unix seconds> } } }`, written like
+ * the other private files (0600, 0700 folder, atomic rename). `answered` holds
+ * peers saved only because this agent answered them (review m-f): capped at
+ * {@link HYBRID_SEEN_MAX_ANSWERED_PEERS}, oldest dropped first, and a peer
+ * moves to `peers` once its card is seen. `keys` holds the newest key each peer sent in a hybrid
  * message this agent answered (review N1), each checked like a card key on
  * every read; capped at {@link HYBRID_SEEN_MAX_KEYS}, oldest dropped first.
  *
@@ -39,15 +50,18 @@ import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./
  * merges (keeping the larger time per peer) and writes it, so two processes
  * cannot lose each other's entries, and `forget` cannot drop a peer another
  * process just recorded. A process waits for a held lock up to a timeout, then
- * fails (the transport logs it and keeps the sighting in memory). A lock older
- * than {@link LOCK_STALE_MS} was left by a process that died, and is taken over.
+ * fails (the transport logs it and keeps the sighting in memory). The wait
+ * blocks the process (`agx serve` included) for at most that timeout. The lock
+ * holds a random token: it is released only while it still holds ours, and a
+ * lock older than {@link LOCK_STALE_MS} (left by a process that died) is taken
+ * over by renaming it aside and checking it is the one seen (review m-g).
  *
  * Like the key file, a file other users can read is refused: it lists who this
  * agent talks to.
  *
- * Capped at {@link HYBRID_SEEN_MAX_PEERS}: past it, NEW peers are refused
- * (`record` returns false and the transport warns) and none is evicted, since
- * forgetting a peer is a downgrade. A file that cannot be read is an error
+ * `peers` is capped at {@link HYBRID_SEEN_MAX_PEERS}: past it, NEW peers are
+ * refused (`record` returns false and the transport warns) and none is evicted,
+ * since forgetting a peer is a downgrade. A file that cannot be read is an error
  * (in words that do not quote it), never an empty record.
  */
 const fileSchema = z.object({
@@ -56,6 +70,9 @@ const fileSchema = z.object({
 		z.string().regex(/^[0-9a-f]{64}$/),
 		z.number().refine(isSightingTime),
 	),
+	answered: z
+		.record(z.string().regex(/^[0-9a-f]{64}$/), z.number().refine(isSightingTime))
+		.optional(),
 	keys: z
 		.record(
 			z.string().regex(/^[0-9a-f]{64}$/),
@@ -74,10 +91,47 @@ function sleepSync(ms: number): void {
 	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Run `fn` holding `lockPath` (O_EXCL create; removed after). */
+/**
+ * Remove the lock at `lockPath` only if it holds `token`. The lock is renamed
+ * aside first (atomic), so only one process can move a given lock; if what was
+ * moved is not the lock expected (another process took over or re-created it),
+ * it is put back with `link`, which never replaces a lock made since. True when
+ * the expected lock was removed. Never throws: a lock already gone is fine.
+ */
+function takeOverStale(lockPath: string, token: string): boolean {
+	const aside = `${lockPath}.${randomBytes(8).toString("hex")}`;
+	try {
+		renameSync(lockPath, aside);
+	} catch {
+		return false; // gone already, or moved by another process
+	}
+	let moved: string | undefined;
+	try {
+		moved = readFileSync(aside, "utf8");
+	} catch {
+		moved = undefined;
+	}
+	if (moved !== token) {
+		try {
+			linkSync(aside, lockPath);
+		} catch {
+			// a new lock was made meanwhile: that one stands
+		}
+	}
+	try {
+		unlinkSync(aside);
+	} catch {
+		// nothing left to clean
+	}
+	return moved === token;
+}
+
+/** Run `fn` holding `lockPath` (O_EXCL create with a random token; released
+ * only while it still holds that token). */
 function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
 	ensureDir(dirname(lockPath));
 	const deadline = Date.now() + timeoutMs;
+	const token = randomBytes(16).toString("hex");
 	for (;;) {
 		let fd: number | undefined;
 		try {
@@ -89,28 +143,28 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
 		}
 		if (fd !== undefined) {
 			try {
-				writeSync(fd, String(process.pid));
+				writeSync(fd, token);
 			} finally {
 				closeSync(fd);
 			}
 			try {
 				return fn();
 			} finally {
-				unlinkSync(lockPath);
+				// A lock that is gone or taken over must not turn a good write
+				// into a failure, nor be removed from its new holder.
+				takeOverStale(lockPath, token);
 			}
 		}
-		let age: number | undefined;
+		let seen: string;
+		let age: number;
 		try {
+			seen = readFileSync(lockPath, "utf8");
 			age = Date.now() - statSync(lockPath).mtimeMs;
 		} catch {
 			continue; // released in the meantime
 		}
 		if (age > LOCK_STALE_MS) {
-			try {
-				unlinkSync(lockPath);
-			} catch {
-				// another process took it over first
-			}
+			takeOverStale(lockPath, seen);
 			continue;
 		}
 		if (Date.now() >= deadline) {
@@ -122,17 +176,23 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
 
 export function fileHybridSeenStore(
 	profile: string,
-	options?: { maxPeers?: number; maxKeys?: number; lockTimeoutMs?: number },
+	options?: {
+		maxPeers?: number;
+		maxAnsweredPeers?: number;
+		maxKeys?: number;
+		lockTimeoutMs?: number;
+	},
 ): HybridSeenStore & { check(): void } {
 	const path = hybridSeenPath(profile);
 	const lockPath = `${path}.lock`;
 	const maxPeers = options?.maxPeers ?? HYBRID_SEEN_MAX_PEERS;
+	const maxAnswered = options?.maxAnsweredPeers ?? HYBRID_SEEN_MAX_ANSWERED_PEERS;
 	const maxKeys = options?.maxKeys ?? HYBRID_SEEN_MAX_KEYS;
 	const lockTimeoutMs = options?.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
 
-	const read = (): { peers: Record<string, number>; keys: Map<string, LearnedKey> } => {
+	const read = (): { tiers: SightingTiers; keys: Map<string, LearnedKey> } => {
 		if (!existsSync(path)) {
-			return { peers: {}, keys: new Map() };
+			return { tiers: { peers: {}, answered: {} }, keys: new Map() };
 		}
 		if (isTooPermissive(path)) {
 			throw new AgxCliError(
@@ -164,16 +224,17 @@ export function fileHybridSeenStore(
 			}
 			keys.set(peer, { key, at });
 		}
-		return { peers: parsed.data.peers, keys };
+		return { tiers: { peers: parsed.data.peers, answered: parsed.data.answered ?? {} }, keys };
 	};
 
-	const write = (peers: Record<string, number>, keys: Map<string, LearnedKey>): void => {
+	const write = (tiers: SightingTiers, keys: Map<string, LearnedKey>): void => {
 		const keyEntries = [...keys].map(
 			([peer, { key, at }]) => [peer, { ek: mlKemPublicKeyToBase64(key), at }] as const,
 		);
 		writePrivateJson(path, {
 			version: 1,
-			peers,
+			peers: tiers.peers,
+			...(Object.keys(tiers.answered).length > 0 ? { answered: tiers.answered } : {}),
 			...(keyEntries.length > 0 ? { keys: Object.fromEntries(keyEntries) } : {}),
 		});
 	};
@@ -183,20 +244,21 @@ export function fileHybridSeenStore(
 		check: () => {
 			read();
 		},
-		get: (peer) => read().peers[peer],
+		get: (peer) => sightingInTiers(read().tiers, peer),
 		getKey: (peer) => read().keys.get(peer),
-		record(peer, createdAt) {
+		record(peer, createdAt, opts) {
 			if (!isSightingTime(createdAt)) {
 				return false;
 			}
 			return withLock(lockPath, lockTimeoutMs, () => {
-				const { peers, keys } = read();
-				const current = peers[peer];
-				if (current === undefined && Object.keys(peers).length >= maxPeers) {
+				const { tiers, keys } = read();
+				const before = JSON.stringify(tiers);
+				const answered = opts?.answered === true;
+				if (!recordInTiers(tiers, peer, createdAt, answered, maxPeers, maxAnswered)) {
 					return false;
 				}
-				if (current === undefined || current < createdAt) {
-					write({ ...peers, [peer]: createdAt }, keys);
+				if (JSON.stringify(tiers) !== before) {
+					write(tiers, keys);
 				}
 				return true;
 			});
@@ -206,31 +268,32 @@ export function fileHybridSeenStore(
 				return;
 			}
 			withLock(lockPath, lockTimeoutMs, () => {
-				const { peers, keys } = read();
+				const { tiers, keys } = read();
 				if ((keys.get(peer)?.at ?? -1) >= at) {
 					return;
 				}
 				keys.set(peer, { key, at });
 				dropOldestKeys(keys, maxKeys);
-				write(peers, keys);
+				write(tiers, keys);
 			});
 		},
 		forget(peer, newerThan) {
 			withLock(lockPath, lockTimeoutMs, () => {
-				const { peers, keys } = read();
-				const current = peers[peer];
+				const { tiers, keys } = read();
 				const key = keys.get(peer);
-				const dropPeer = current !== undefined && newerThan > current;
 				const dropKey = key !== undefined && newerThan > key.at;
+				const dropPeer = forgetInTiers(tiers, peer, newerThan);
 				if (!dropPeer && !dropKey) {
 					return;
 				}
-				const { [peer]: _dropped, ...rest } = peers;
 				if (dropKey) {
 					keys.delete(peer);
 				}
-				write(dropPeer ? rest : peers, keys);
+				write(tiers, keys);
 			});
 		},
 	};
 }
+
+/** Internal, for tests only. */
+export const __lockForTests = { withLock, takeOverStale };
