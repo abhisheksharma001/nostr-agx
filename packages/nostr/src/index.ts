@@ -31,11 +31,26 @@ export {
 	MAX_EXPIRATION_SEC,
 	MAX_WRAP_BACKDATE_SEC,
 	type Rumor,
+	type UnwrapFailure,
+	type UnwrapOutcome,
 	type UnwrappedRumor,
 	unwrapRumor,
+	unwrapRumorDetailed,
 	WRAP_TTL_SEC,
 	wrapRumor,
 } from "./giftwrap";
+// NOS-31 hybrid post-quantum seal. Explicit, not `export *`: hybrid.ts also
+// holds test-only KDF seams that must not become public API.
+export {
+	AgxHybridInputError,
+	AgxHybridOpenError,
+	generateMlKemKeyPair,
+	HYBRID_SCHEME,
+	MLKEM768_CIPHERTEXT_BYTES,
+	MLKEM768_PUBLIC_KEY_BYTES,
+	MLKEM768_SECRET_KEY_BYTES,
+	mlKemPublicKeyFromSecretKey,
+} from "./hybrid";
 export * from "./ids";
 export * from "./keys";
 export * from "./kinds";

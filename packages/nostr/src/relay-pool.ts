@@ -13,8 +13,7 @@ import { isIgnorableReceiptRumor, openMessageRumor, openReceiptRumor } from "./e
 import {
 	eventExpiration,
 	MAX_WRAP_BACKDATE_SEC,
-	unwrapRumor,
-	type UnwrappedRumor,
+	unwrapRumorDetailed,
 } from "./giftwrap";
 import type { WebSocketImpl } from "./ws";
 
@@ -923,6 +922,8 @@ export async function listenEvents(
 	params: { pubkey: string } & AgxTransportListenerOptions & {
 		logger?: AgxLogger;
 		ws?: WebSocketImpl;
+		/** This agent's ML-KEM-768 keys, to open `nip44+mlkem768` seals. */
+		mlKemSecretKeys?: readonly Uint8Array[];
 	},
 	callback: (
 		data: AgxIncomingMessage | AgxIncomingReceipt,
@@ -1004,9 +1005,13 @@ export async function listenEvents(
 							await params.onDiscarded?.([event.id]);
 							return;
 						}
-						let unwrapped: UnwrappedRumor | null;
+						let outcome: Awaited<ReturnType<typeof unwrapRumorDetailed>>;
 						try {
-							unwrapped = await unwrapRumor({ signer, event });
+							outcome = await unwrapRumorDetailed({
+								signer,
+								event,
+								mlKemSecretKeys: params.mlKemSecretKeys,
+							});
 						} catch (err) {
 							if (!isSignerUnavailable(err)) {
 								log.warn?.("AGX: could not open live gift wrap", {
@@ -1024,10 +1029,19 @@ export async function listenEvents(
 							);
 							return;
 						}
-						if (!unwrapped) {
+						if (!outcome.ok) {
+							// As in poll: discarded either way, but a hybrid seal we
+							// hold no ML-KEM key for is reported apart from junk.
+							if (outcome.reason === "unsupported_scheme") {
+								log.warn?.(
+									"AGX: skipped a live gift wrap sealed with nip44+mlkem768: this agent has no ML-KEM key to open it",
+									{ relay: url },
+								);
+							}
 							await params.onDiscarded?.([event.id]);
 							return;
 						}
+						const unwrapped = outcome.unwrapped;
 
 						// A receipt with a status a newer peer added: ignored, by the spec,
 						// rather than counted and warned about as malformed. Recorded as seen

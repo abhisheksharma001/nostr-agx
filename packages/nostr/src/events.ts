@@ -18,6 +18,8 @@ import {
 	unwrapRumor,
 	wrapRumor,
 } from "./giftwrap";
+import { HYBRID_ENCRYPTION } from "./encryption";
+import { HYBRID_PREFIX_BYTES } from "./hybrid";
 import { randomId } from "./ids";
 import { CARD_KIND, DELETION_KIND, MESSAGE_KIND, RECEIPT_KIND } from "./kinds";
 import type { AgxSigner } from "./signer";
@@ -224,20 +226,32 @@ const WRAP_ENVELOPE_BYTES = new TextEncoder().encode(
 ).length;
 
 /** Plaintext size of the SEAL — the outer NIP-44 layer's input — for a rumor
- * of `rumorBytes`. */
-function sealPlaintextBytes(rumorBytes: number): number {
-	return SEAL_ENVELOPE_BYTES + nip44PayloadBytes(rumorBytes);
+ * of `rumorBytes`.
+ *
+ * `nip44`: the seal content is the rumor NIP-44-encrypted by the signer.
+ * `nip44+mlkem768` (layout C): the seal content is the hybrid payload, a fixed
+ * {@link HYBRID_PREFIX_BYTES}-byte `<scheme>:<base64 ct>:` prefix in front of
+ * an ordinary NIP-44 payload of the rumor (under the ML-KEM-derived key), with
+ * no NIP-44 layer from the signer. All of it is ASCII, so nothing escapes when
+ * the seal is serialized. */
+function sealPlaintextBytes(rumorBytes: number, scheme = "nip44"): number {
+	const prefix = scheme === HYBRID_ENCRYPTION ? HYBRID_PREFIX_BYTES : 0;
+	return SEAL_ENVELOPE_BYTES + prefix + nip44PayloadBytes(rumorBytes);
 }
 
 /**
  * Upper bound on the normalized gift-wrap size produced by a rumor of
  * `plaintextBytes` (see {@link exchangeMessagePlaintextBytes}): the rumor is
- * NIP-44-encrypted into a seal, and the seal NIP-44-encrypted into the wrap.
+ * encrypted into a seal, and the seal NIP-44-encrypted into the wrap.
+ * `scheme` is the seal's encryption scheme (default `nip44`).
  */
-export function worstCaseEventBytes(plaintextBytes: number): number {
+export function worstCaseEventBytes(
+	plaintextBytes: number,
+	scheme = "nip44",
+): number {
 	return (
 		WRAP_ENVELOPE_BYTES +
-		nip44PayloadBytes(sealPlaintextBytes(plaintextBytes))
+		nip44PayloadBytes(sealPlaintextBytes(plaintextBytes, scheme))
 	);
 }
 
@@ -261,33 +275,38 @@ export const MAX_CONFORMING_EVENT_BYTES =
  * size, not a power of two, so a doubling loop cannot express it in general;
  * walk chunk-aligned candidates upward and keep the last that fits.
  */
-export const INTEROP_MAX_PLAINTEXT_BYTES = (() => {
+export const INTEROP_MAX_PLAINTEXT_BYTES = interopMaxPlaintextBytes("nip44");
+
+/** {@link INTEROP_MAX_PLAINTEXT_BYTES} for a given seal scheme. For
+ * `nip44+mlkem768` it is the same 28,672 bytes: its prefix fits in the padding
+ * slack the wrap has at that size (pinned in events.hybrid-size.test.ts). */
+export function interopMaxPlaintextBytes(scheme: string): number {
 	let best = 1;
 	// worstCaseEventBytes is monotonic, so the first size that does not fit ends
 	// it. Step by the smallest chunk (32) — the search space is bounded by the
-	// interop ceiling and this runs once at module load.
+	// interop ceiling.
 	for (
 		let bytes = 32;
 		bytes <= NIP44_EXTENDED_PREFIX_THRESHOLD;
 		bytes += 32
 	) {
-		if (worstCaseEventBytes(bytes) > INTEROP_MAX_EVENT_BYTES) {
+		if (worstCaseEventBytes(bytes, scheme) > INTEROP_MAX_EVENT_BYTES) {
 			break;
 		}
 		best = bytes;
 	}
 	return best;
-})();
+}
 
 /** Guard both NIP-44 layers of a rumor before anything is encrypted, so an
  * oversize payload surfaces as a typed error instead of `nip44.encrypt`'s
  * throw. */
-function assertEncryptable(rumorJson: string): void {
+function assertEncryptable(rumorJson: string, scheme = "nip44"): void {
 	const bytes = new TextEncoder().encode(rumorJson).length;
 	if (bytes > NIP44_MAX_PLAINTEXT_BYTES) {
 		throw new AgxPayloadTooLargeError(bytes);
 	}
-	const sealBytes = sealPlaintextBytes(bytes);
+	const sealBytes = sealPlaintextBytes(bytes, scheme);
 	if (sealBytes > NIP44_MAX_PLAINTEXT_BYTES) {
 		throw new AgxPayloadTooLargeError(sealBytes);
 	}
@@ -325,6 +344,8 @@ export async function signMessageEvent(params: {
 	 * negotiation" in `@nostr-agx/core`'s SPEC.md). Defaults to `nip44`. A scheme
 	 * this build has no seal for throws `AgxNoCommonEncryptionError`. */
 	encryption?: string;
+	/** The recipient's ML-KEM-768 key, for `nip44+mlkem768` (see `wrapRumor`). */
+	recipientMlKemPublicKey?: Uint8Array;
 }): Promise<WrappedAgxEvent & { payload: ExchangePayload }> {
 	const payload = buildExchangePayload({
 		text: params.text,
@@ -351,7 +372,7 @@ export async function signMessageEvent(params: {
 	// Guard the ACTUAL serialized layers (not the raw text): a typed throw here
 	// lets the transport return `ok:false` instead of surfacing
 	// `nip44.encrypt`'s throw as a 500 / a misleading "publish failed".
-	assertEncryptable(JSON.stringify(rumor));
+	assertEncryptable(JSON.stringify(rumor), params.encryption);
 	const event = await wrapRumor({
 		signer: params.signer,
 		rumor,
@@ -359,6 +380,7 @@ export async function signMessageEvent(params: {
 		nowSec: params.nowSec,
 		powBits: params.powBits,
 		encryption: params.encryption,
+		recipientMlKemPublicKey: params.recipientMlKemPublicKey,
 	});
 	return { event, rumorId: rumor.id, payload };
 }
@@ -376,6 +398,10 @@ export async function signReceiptEvent(params: {
 	readAt?: string;
 	nowSec: number;
 	powBits?: number;
+	/** The seal's scheme, as for a message (default `nip44`). */
+	encryption?: string;
+	/** The recipient's ML-KEM-768 key, for `nip44+mlkem768`. */
+	recipientMlKemPublicKey?: Uint8Array;
 }): Promise<WrappedAgxEvent> {
 	const payload = buildReceiptPayload({
 		refEventId: params.refEventId,
@@ -395,13 +421,15 @@ export async function signReceiptEvent(params: {
 	});
 	// Receipts carry only fixed, bounded fields, so this is unreachable in
 	// practice — but guard it so no path can 500 on encrypt.
-	assertEncryptable(JSON.stringify(rumor));
+	assertEncryptable(JSON.stringify(rumor), params.encryption);
 	const event = await wrapRumor({
 		signer: params.signer,
 		rumor,
 		recipientPubkey: params.recipientPubkey,
 		nowSec: params.nowSec,
 		powBits: params.powBits,
+		encryption: params.encryption,
+		recipientMlKemPublicKey: params.recipientMlKemPublicKey,
 	});
 	return { event, rumorId: rumor.id };
 }
@@ -520,6 +548,8 @@ export function isIgnorableReceiptRumor(unwrapped: UnwrappedRumor): boolean {
 export async function openMessageEvent(params: {
 	signer: AgxSigner;
 	event: Event;
+	/** This agent's ML-KEM-768 keys, to open `nip44+mlkem768` seals. */
+	mlKemSecretKeys?: readonly Uint8Array[];
 }): Promise<OpenedMessage | null> {
 	const unwrapped = await unwrapRumor(params);
 	return unwrapped ? openMessageRumor(unwrapped) : null;
@@ -530,6 +560,8 @@ export async function openMessageEvent(params: {
 export async function openReceiptEvent(params: {
 	signer: AgxSigner;
 	event: Event;
+	/** This agent's ML-KEM-768 keys, to open `nip44+mlkem768` seals. */
+	mlKemSecretKeys?: readonly Uint8Array[];
 }): Promise<OpenedReceipt | null> {
 	const unwrapped = await unwrapRumor(params);
 	return unwrapped ? openReceiptRumor(unwrapped) : null;

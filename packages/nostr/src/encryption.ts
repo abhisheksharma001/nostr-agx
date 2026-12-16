@@ -18,6 +18,59 @@
 export const SUPPORTED_ENCRYPTION: readonly string[] = Object.freeze(["nip44"]);
 
 /**
+ * The hybrid post-quantum scheme (NOS-31): an ML-KEM-768 inner layer in the
+ * seal, inside today's NIP-44 gift wrap. See "Hybrid post-quantum seal" in
+ * SPEC.md. Not in {@link SUPPORTED_ENCRYPTION}: a sender offers it only when it
+ * has hybrid turned on (see {@link supportedEncryption}).
+ */
+export const HYBRID_ENCRYPTION = "nip44+mlkem768";
+
+/**
+ * The schemes a sender can send with: {@link SUPPORTED_ENCRYPTION}, with
+ * {@link HYBRID_ENCRYPTION} in front when the agent has hybrid turned on.
+ *
+ * PROVISIONAL: "on" means the agent holds an ML-KEM-768 key of its own (the
+ * transport's `mlKem` option), so it can also receive hybrid. Off by default,
+ * which leaves every send exactly as before.
+ */
+export function supportedEncryption(
+	hybrid: boolean,
+	base: readonly string[] = SUPPORTED_ENCRYPTION,
+): readonly string[] {
+	return hybrid
+		? Object.freeze([
+				HYBRID_ENCRYPTION,
+				...base.filter((s) => s !== HYBRID_ENCRYPTION),
+			])
+		: base;
+}
+
+/**
+ * The no-downgrade rule for a peer this sender has seen advertise hybrid.
+ *
+ * `seenHybridAt` is the `created_at` of the newest card in which this sender
+ * saw the peer list {@link HYBRID_ENCRYPTION} with a usable key, or undefined
+ * if it never has. `cardCreatedAt` is the `created_at` of the card read now, or
+ * null when no card was found or no relay answered.
+ *
+ * Anything other than hybrid is allowed only if the peer was never seen with
+ * hybrid, or a NEWER signed card has withdrawn it. A missing card, an
+ * unreachable relay, the same card or an older one (a rollback served by a
+ * relay) is refused: that is exactly how a relay that hides a card would
+ * otherwise turn the post-quantum layer off.
+ */
+export function allowedAfterHybridSeen(
+	chosen: string,
+	seenHybridAt: number | undefined,
+	cardCreatedAt: number | null,
+): boolean {
+	if (chosen === HYBRID_ENCRYPTION || seenHybridAt === undefined) {
+		return true;
+	}
+	return cardCreatedAt !== null && cardCreatedAt > seenHybridAt;
+}
+
+/**
  * What a card with no `encryption` field is read as. Every agent from before
  * negotiation existed sent and received `nip44` only, so that is what silence
  * means.
@@ -43,6 +96,24 @@ export class AgxNoCommonEncryptionError extends Error {
 			`No common encryption scheme: this peer's Agent Card lists none that this agent can send (it sends: ${supported.join(", ") || "none"}). Nothing was sent.`,
 		);
 		this.name = "AgxNoCommonEncryptionError";
+	}
+}
+
+/**
+ * This sender has seen the peer advertise {@link HYBRID_ENCRYPTION}, and the
+ * card it can read now no longer does (it is missing, unreachable, or not
+ * newer than the one that advertised it). Nothing was sent: sending `nip44`
+ * would be the downgrade a relay hiding the card is after.
+ *
+ * A kind of {@link AgxNoCommonEncryptionError}, so every caller that handles
+ * that refusal (code `no_common_encryption`) handles this one too. Fixed text;
+ * nothing from the peer's card.
+ */
+export class AgxEncryptionDowngradeError extends AgxNoCommonEncryptionError {
+	constructor(supported: readonly string[] = SUPPORTED_ENCRYPTION) {
+		super(supported);
+		this.message = `Encryption downgrade refused: this peer advertised ${HYBRID_ENCRYPTION} before, and its Agent Card no longer shows it (the card is missing, could not be read, or is not newer than the one that did). Nothing was sent.`;
+		this.name = "AgxEncryptionDowngradeError";
 	}
 }
 

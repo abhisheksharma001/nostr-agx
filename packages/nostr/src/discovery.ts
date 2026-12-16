@@ -2,6 +2,8 @@ import type { AgxPeerCard } from "@nostr-agx/core";
 import type { Event } from "nostr-tools";
 import { z } from "zod";
 import { toNpub } from "./address";
+import { HYBRID_ENCRYPTION } from "./encryption";
+import { MLKEM768_PUBLIC_KEY_BYTES } from "./hybrid";
 import { CARD_KIND, RELAY_LIST_KIND } from "./kinds";
 import { fetchByAuthor, fetchByAuthorWithStatus } from "./relay-pool";
 import type { AgxSigner } from "./signer";
@@ -52,6 +54,25 @@ const peerCardContentSchema = z.object({
 		.catch([]),
 });
 
+/** base64 (RFC 4648, padded) length of a 1,184-byte ML-KEM-768 key. */
+const MLKEM768_PUBLIC_KEY_BASE64_CHARS = 4 * Math.ceil(MLKEM768_PUBLIC_KEY_BYTES / 3);
+
+/** What a sender reads from a card to choose a scheme, on its own. */
+const peerEncryptionSchema = z.object({
+	encryption: peerCardContentSchema.shape.encryption,
+	// Only the one key this build uses is read, bounded before decoding.
+	encryptionKeys: z
+		.object({
+			[HYBRID_ENCRYPTION]: z
+				.string()
+				.max(MLKEM768_PUBLIC_KEY_BASE64_CHARS)
+				.nullish()
+				.catch(null),
+		})
+		.nullish()
+		.catch(null),
+});
+
 export interface AgentCard {
 	v: 1;
 	org: string;
@@ -62,6 +83,9 @@ export interface AgentCard {
 	capabilities: string[];
 	payloadTypes: string[];
 	encryption: string[];
+	/** Per-scheme public keys a sender needs, base64. Present only for an agent
+	 * with hybrid on: `{ "nip44+mlkem768": <ML-KEM-768 encapsulation key> }`. */
+	encryptionKeys?: Record<string, string>;
 	version: string;
 	skills?: AgentSkill[];
 	extensions?: AgentCardExtension[];
@@ -75,6 +99,10 @@ type BuildCardParams = {
 	capabilities: string[];
 	payloadTypes: string[];
 	encryption?: string[];
+	/** This agent's ML-KEM-768 encapsulation key (1,184 bytes). When given, the
+	 * card lists `nip44+mlkem768` first and publishes the key; a card cannot
+	 * list that scheme without one. */
+	mlKemPublicKey?: Uint8Array;
 	skills?: AgentSkill[];
 	extensions?: AgentCardExtension[];
 };
@@ -99,6 +127,7 @@ export function buildCardWithWarnings(params: BuildCardParams): {
 	const typed = parseAgentCardMetadata(params, declaredExtensions);
 	const hasTypedMetadata =
 		typed.skills !== undefined || typed.extensions !== undefined;
+	const { encryption, encryptionKeys } = cardEncryption(params);
 	return {
 		card: {
 			v: 1,
@@ -108,7 +137,8 @@ export function buildCardWithWarnings(params: BuildCardParams): {
 			relays: params.relays,
 			capabilities: params.capabilities,
 			payloadTypes: params.payloadTypes,
-			encryption: params.encryption ?? ["nip44"],
+			encryption,
+			...(encryptionKeys ? { encryptionKeys } : {}),
 			version: hasTypedMetadata ? TYPED_CARD_VERSION : CARD_VERSION,
 			...(typed.skills === undefined ? {} : { skills: typed.skills }),
 			...(typed.extensions === undefined
@@ -117,6 +147,61 @@ export function buildCardWithWarnings(params: BuildCardParams): {
 		},
 		warnings: typed.warnings ?? [],
 	};
+}
+
+/** The card's `encryption` list and, with an ML-KEM key, its `encryptionKeys`.
+ * Throws for a list that names hybrid with no key, or a key of the wrong size:
+ * a card like that would make every hybrid sender refuse this agent. */
+function cardEncryption(params: BuildCardParams): {
+	encryption: string[];
+	encryptionKeys?: Record<string, string>;
+} {
+	const listed = params.encryption ?? ["nip44"];
+	const key = params.mlKemPublicKey;
+	if (key === undefined) {
+		if (listed.includes(HYBRID_ENCRYPTION)) {
+			throw new Error(
+				`An Agent Card cannot list ${HYBRID_ENCRYPTION} without this agent's ML-KEM-768 public key.`,
+			);
+		}
+		return { encryption: listed };
+	}
+	if (!(key instanceof Uint8Array) || key.length !== MLKEM768_PUBLIC_KEY_BYTES) {
+		throw new Error(
+			`An Agent Card's ML-KEM-768 public key must be ${MLKEM768_PUBLIC_KEY_BYTES} bytes.`,
+		);
+	}
+	return {
+		encryption: [
+			HYBRID_ENCRYPTION,
+			...listed.filter((s) => s !== HYBRID_ENCRYPTION),
+		],
+		encryptionKeys: { [HYBRID_ENCRYPTION]: bytesToBase64(key) },
+	};
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+	let binary = "";
+	for (const b of bytes) {
+		binary += String.fromCharCode(b);
+	}
+	return btoa(binary);
+}
+
+/** Canonical padded base64 of exactly `length` bytes, or null. */
+function base64ToBytes(text: string, length: number): Uint8Array | null {
+	let binary: string;
+	try {
+		binary = atob(text);
+	} catch {
+		return null;
+	}
+	if (binary.length !== length) {
+		return null;
+	}
+	const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+	// atob tolerates missing padding and stray trailing bits: one spelling only.
+	return bytesToBase64(bytes) === text ? bytes : null;
 }
 
 /** Sign a replaceable Agent Card event (kind 11337, UNENCRYPTED). */
@@ -264,9 +349,23 @@ export async function resolvePeerCardWithStatus(
 	relays: string[],
 	signer?: AgxSigner,
 	ws?: WebSocketImpl,
-): Promise<{ card: PeerCard | null; reachable: boolean }> {
+	options?: {
+		/** Also return the card's encryption fields, read on their own (see
+		 * {@link parsePeerEncryption}). */
+		withEncryption?: boolean;
+	},
+): Promise<{
+	card: PeerCard | null;
+	reachable: boolean;
+	/** With `withEncryption` only: null when no card was found. */
+	encryption?: PeerEncryption | null;
+}> {
 	if (relays.length === 0) {
-		return { card: null, reachable: false };
+		return {
+			card: null,
+			reachable: false,
+			...(options?.withEncryption ? { encryption: null } : {}),
+		};
 	}
 	const { events, answered } = await fetchByAuthorWithStatus({
 		relays,
@@ -276,7 +375,66 @@ export async function resolvePeerCardWithStatus(
 		signer,
 		ws,
 	});
-	return { card: parsePeerCard(events[0]), reachable: answered > 0 };
+	return {
+		card: parsePeerCard(events[0]),
+		reachable: answered > 0,
+		...(options?.withEncryption
+			? { encryption: parsePeerEncryption(events[0]) }
+			: {}),
+	};
+}
+
+/** What a sender needs from a peer's card to choose an encryption scheme. */
+export interface PeerEncryption {
+	/** The card's `encryption` list; undefined when the card has no such field
+	 * (legacy), empty when it lists none or the list could not be read. */
+	schemes?: string[];
+	/** The card's ML-KEM-768 encapsulation key for `nip44+mlkem768`: exactly
+	 * 1,184 bytes from canonical base64, or null when absent or not that. Only
+	 * its length is checked here; FIPS 203's modulus check runs when a seal is
+	 * built to it. */
+	mlKem768PublicKey: Uint8Array | null;
+	/** The card event's `created_at`: what the no-downgrade rule compares. */
+	createdAt: number;
+}
+
+/**
+ * Read only the encryption fields of a card EVENT, with their own bounded
+ * schema, independent of every other field. A card that {@link parsePeerCard}
+ * drops for an unrelated field (a long `org`, too many capabilities) still
+ * says which schemes it wants, so a sender never reads such a card as legacy
+ * `nip44` when it lists something stronger (NOS-30 review S2). Null when there
+ * is no card or its content is not a JSON object.
+ */
+export function parsePeerEncryption(
+	latest: Event | undefined,
+): PeerEncryption | null {
+	if (!latest) {
+		return null;
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(latest.content);
+	} catch {
+		return null;
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		return null;
+	}
+	const parsed = peerEncryptionSchema.safeParse(raw);
+	if (!parsed.success) {
+		return null;
+	}
+	const { encryption, encryptionKeys } = parsed.data;
+	const keyText = encryptionKeys?.[HYBRID_ENCRYPTION];
+	return {
+		...(encryption == null ? {} : { schemes: encryption }),
+		mlKem768PublicKey:
+			typeof keyText === "string"
+				? base64ToBytes(keyText, MLKEM768_PUBLIC_KEY_BYTES)
+				: null,
+		createdAt: latest.created_at,
+	};
 }
 
 /** Parse a card EVENT (kind 11337) into a {@link PeerCard}. Null when absent

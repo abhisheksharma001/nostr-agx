@@ -11,19 +11,25 @@ import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { nip44 } from "nostr-tools";
 
 /**
- * Hybrid post-quantum seal (NOS-31), the post-quantum INNER layer only.
+ * Hybrid post-quantum seal (NOS-31), the post-quantum layer of the
+ * `nip44+mlkem768` scheme.
  *
- * The seal is nested: the signer's ordinary NIP-44 v2 encryption (classical,
- * secp256k1 ECDH, done by the {@link AgxSigner} as today) wraps an inner
- * payload that this module produces with an ML-KEM-768 key. Reading the rumor
- * needs both layers broken, so the seal is never weaker than today's, and
- * this module never sees the nsec or a NIP-44 conversation key: remote
- * signers (NIP-07 / NIP-46) keep working.
+ * Layout C (see "Hybrid post-quantum seal" in SPEC.md): the kind-13 seal's
+ * content IS the payload this module produces, signed by the sender through
+ * its {@link AgxSigner}; the gift wrap around the seal is today's NIP-44 v2
+ * under a fresh one-time key, and that wrap layer is the classical half.
+ * Reading the rumor off the network needs both broken: secp256k1 (the wrap)
+ * and ML-KEM-768 (this layer). This module never sees the nsec or a NIP-44
+ * conversation key, so remote signers (NIP-07 / NIP-46) keep working; the
+ * signer only signs the seal.
  *
- *   part B, sending: seal.content = signer.nip44Encrypt(recipient, sealInner(...rumor))
- *   part B, opening: rumor = openInner(...signer.nip44Decrypt(seal.pubkey, seal.content))
+ *   sending: seal.content = sealInner({ ..., plaintext: rumor JSON })
+ *   opening: rumor JSON   = openInner({ senderPubkey: VERIFIED seal.pubkey, ..., payload: seal.content })
  *
- * Inner payload (a string, so it is the signer's NIP-44 plaintext):
+ * A seal outside its wrap (a log, a disk, a memory dump) is protected by
+ * ML-KEM-768 alone.
+ *
+ * Payload:
  *
  *   "agx-hybrid-nip44-mlkem768-v1" ":" base64(ct) ":" NIP-44 v2 payload
  *
@@ -65,6 +71,48 @@ const DK_EK_HASH_END = 2368;
 const CT_BASE64_CHARS = 4 * Math.ceil(MLKEM768_CIPHERTEXT_BYTES / 3);
 const PREFIX = `${HYBRID_SCHEME}:`;
 const HEX64 = /^[0-9a-f]{64}$/;
+/** Where ek sits in an ML-KEM-768 dk: [384k, 768k + 32) with k = 3. */
+const DK_EK_START = 1152;
+
+/** Bytes a payload carries in front of its NIP-44 part: `<scheme>:<base64 ct>:`
+ * (28 + 1 + 1452 + 1 = 1,482). All ASCII, so characters are bytes. */
+export const HYBRID_PREFIX_BYTES = PREFIX.length + CT_BASE64_CHARS + 1;
+
+/** True when `content` is meant to be a hybrid payload (it names the scheme).
+ * A NIP-44 v2 payload is plain base64 and can never start this way. Says
+ * nothing about whether it opens. */
+export function isHybridPayload(content: unknown): boolean {
+	return typeof content === "string" && content.startsWith(PREFIX);
+}
+
+/**
+ * The encapsulation key (public half, 1,184 bytes) inside an ML-KEM-768
+ * decapsulation key, after the FIPS 203 §7.3 checks a dk must pass before
+ * use: the length, and the hash check H(dk[1152:2336]) == dk[2336:2368].
+ * Throws {@link AgxHybridInputError} for a dk that fails either. Returns a
+ * copy, so the caller can never write into the secret key through it.
+ */
+export function mlKemPublicKeyFromSecretKey(secretKey: Uint8Array): Uint8Array {
+	const dk = checkBytes(
+		secretKey,
+		MLKEM768_SECRET_KEY_BYTES,
+		"recipientMlKemSecretKey",
+	);
+	const ek = dk.subarray(DK_EK_START, DK_EK_HASH_START);
+	const stored = dk.subarray(DK_EK_HASH_START, DK_EK_HASH_END);
+	const hash = sha3_256(ek);
+	let diff = 0;
+	for (let i = 0; i < KEY_BYTES; i++) {
+		diff |= hash[i] ^ stored[i];
+	}
+	if (diff !== 0) {
+		throw new AgxHybridInputError(
+			"recipientMlKemSecretKey",
+			"is not a valid ML-KEM-768 decapsulation key",
+		);
+	}
+	return ek.slice();
+}
 
 export type HybridInputField =
 	| "senderPubkey"

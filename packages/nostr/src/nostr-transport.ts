@@ -20,6 +20,7 @@ import type { Event } from "nostr-tools";
 import { normalizePubkey } from "./address";
 import {
 	buildCardWithWarnings,
+	type PeerEncryption,
 	type ResolvedPeerRelays,
 	resolveNip05,
 	resolvePeerCardWithStatus,
@@ -28,10 +29,15 @@ import {
 	signRelayListEvent,
 } from "./discovery";
 import {
+	AgxEncryptionDowngradeError,
 	AgxNoCommonEncryptionError,
+	allowedAfterHybridSeen,
 	chooseEncryption,
+	HYBRID_ENCRYPTION,
 	SUPPORTED_ENCRYPTION,
+	supportedEncryption,
 } from "./encryption";
+import { mlKemPublicKeyFromSecretKey } from "./hybrid";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
@@ -48,8 +54,7 @@ import {
 import {
 	eventExpiration,
 	MAX_WRAP_BACKDATE_SEC,
-	type UnwrappedRumor,
-	unwrapRumor,
+	unwrapRumorDetailed,
 } from "./giftwrap";
 import {
 	listenEvents,
@@ -95,6 +100,21 @@ export interface NostrTransportConfig {
 	 * ready-made lazy resolver.
 	 */
 	relayProxy?: RelayProxyInput;
+	/**
+	 * Turn on the hybrid post-quantum scheme `nip44+mlkem768` (NOS-31) with
+	 * this agent's ML-KEM-768 decapsulation key (2,400 bytes, from
+	 * `generateMlKemKeyPair`; never derived from the Nostr key). With it the
+	 * agent advertises the scheme and the key's public half in its Agent Card,
+	 * opens hybrid seals, seals with hybrid to peers that list it, and refuses
+	 * to fall back to `nip44` for a peer it has seen advertise hybrid. Without
+	 * it nothing changes. `retiredSecretKeys` are only tried when opening, for a
+	 * rotation overlap. Every key is checked (FIPS 203 §7.3) when the transport
+	 * is created; the key is never logged.
+	 */
+	mlKem?: {
+		secretKey: Uint8Array;
+		retiredSecretKeys?: readonly Uint8Array[];
+	};
 }
 
 function nowSec(): number {
@@ -148,7 +168,28 @@ function evictExpired(cache: Map<string, CacheEntry<unknown>>): void {
 /** Same reason and same key as {@link peerRelayCache}: a host that builds a new
  * transport per send or per tick would otherwise look a peer's card up again on
  * every one of them. */
-const peerCardCache = new Map<string, CacheEntry<AgxResolvedPeer["card"]>>();
+const peerCardCache = new Map<
+	string,
+	CacheEntry<{ card: AgxResolvedPeer["card"]; encryption: PeerEncryption | null }>
+>();
+
+/**
+ * For each (our identity, peer) pair: the `created_at` of the newest card in
+ * which we saw the peer list `nip44+mlkem768` with a usable key. Read by the
+ * no-downgrade rule ({@link allowedAfterHybridSeen}).
+ *
+ * Module-scoped, like the caches above, so it outlives a transport. It is NOT
+ * persisted: a new process (each `agx send`) starts with nothing seen, and so
+ * reads a hidden card as legacy on its first contact, as every sender does.
+ * Not bounded and never expired on purpose: forgetting an entry is a downgrade.
+ * One small entry per hybrid peer actually contacted.
+ */
+const hybridSeen = new Map<string, number>();
+
+/** Test-only: forgets which peers were seen with hybrid. */
+export function __resetHybridSeenForTests(): void {
+	hybridSeen.clear();
+}
 
 /** Drops every cached copy of `pubkey`'s card, whichever identity or relay set
  * cached it (a key ends with the peer's pubkey; see `peerRelayCacheKey`). Used
@@ -185,6 +226,12 @@ export class NostrTransport implements AgxTransport {
 	readonly pollLookbackSec = MAX_WRAP_BACKDATE_SEC;
 	private readonly signer: AgxSigner;
 	private readonly publicKey: string;
+	/** What this agent sends with, strongest first. */
+	private readonly encryption: readonly string[];
+	/** Our ML-KEM-768 keys, current first; empty when hybrid is off. */
+	private readonly mlKemSecretKeys: readonly Uint8Array[];
+	/** The public half of the current key, for the Agent Card. */
+	private readonly mlKemPublicKey?: Uint8Array;
 	private readonly relays: string[];
 	private readonly logger?: AgxLogger;
 	private readonly ws?: WebSocketImpl | undefined;
@@ -217,6 +264,16 @@ export class NostrTransport implements AgxTransport {
 	/** Resolves the signer's public key once, up front, so `whoami()` stays
 	 * synchronous (the `AgxTransport` contract) even for a remote signer. */
 	static async create(config: NostrTransportConfig): Promise<NostrTransport> {
+		// Before anything is started: a key that fails FIPS 203's checks is a
+		// configuration error, not something to find on the first hybrid seal.
+		if (config.mlKem) {
+			for (const key of [
+				config.mlKem.secretKey,
+				...(config.mlKem.retiredSecretKeys ?? []),
+			]) {
+				mlKemPublicKeyFromSecretKey(key);
+			}
+		}
 		const publicKey = await config.signer.getPublicKey();
 		let proxy: RelayProxyHandle | undefined;
 		try {
@@ -261,6 +318,16 @@ export class NostrTransport implements AgxTransport {
 	) {
 		this.signer = config.signer;
 		this.publicKey = publicKey;
+		this.mlKemSecretKeys = config.mlKem
+			? [config.mlKem.secretKey, ...(config.mlKem.retiredSecretKeys ?? [])]
+			: [];
+		this.mlKemPublicKey = config.mlKem
+			? mlKemPublicKeyFromSecretKey(config.mlKem.secretKey)
+			: undefined;
+		this.encryption = supportedEncryption(
+			config.mlKem !== undefined,
+			SUPPORTED_ENCRYPTION,
+		);
 		this.relays = config.relays;
 		this.logger = config.logger;
 		this.ws = ws;
@@ -351,6 +418,13 @@ export class NostrTransport implements AgxTransport {
 	private async cachedPeerCard(
 		pubkey: string,
 	): Promise<AgxResolvedPeer["card"]> {
+		return (await this.cachedPeerLookup(pubkey)).card;
+	}
+
+	/** The card and, read on their own, its encryption fields. */
+	private async cachedPeerLookup(
+		pubkey: string,
+	): Promise<{ card: AgxResolvedPeer["card"]; encryption: PeerEncryption | null }> {
 		const key = this.peerRelayCacheKey(pubkey);
 		const hit = peerCardCache.get(key);
 		if (hit && hit.expires > Date.now()) {
@@ -361,8 +435,23 @@ export class NostrTransport implements AgxTransport {
 			this.relays,
 			this.signer,
 			this.ws,
+			{ withEncryption: true },
 		).catch(() => null);
 		const card = status?.card ?? null;
+		// A resolver that reports no separate encryption view (an older or a
+		// substituted one) is read from the card, which carries no key.
+		const encryption: PeerEncryption | null =
+			status?.encryption ??
+			(card
+				? {
+						...(card.encryption === undefined
+							? {}
+							: { schemes: card.encryption }),
+						mlKem768PublicKey: null,
+						createdAt: 0,
+					}
+				: null);
+		const value = { card, encryption };
 		// Remember an answer, not a failure: when no relay could be read (or the
 		// lookup threw) nothing was learned about the peer, and caching "no card"
 		// would hold it to the legacy scheme for the whole window. This send still
@@ -370,11 +459,49 @@ export class NostrTransport implements AgxTransport {
 		if (card !== null || status?.reachable === true) {
 			evictExpired(peerCardCache);
 			peerCardCache.set(key, {
-				value: card,
+				value,
 				expires: Date.now() + PEER_CACHE_TTL_MS,
 			});
 		}
-		return card;
+		return value;
+	}
+
+	/**
+	 * Choose the scheme to `recipient`, and the key it needs. Throws
+	 * {@link AgxNoCommonEncryptionError} when nothing is in common, and its
+	 * {@link AgxEncryptionDowngradeError} kind when this agent has seen the peer
+	 * advertise hybrid and the card it reads now does not (see
+	 * {@link allowedAfterHybridSeen}). The no-downgrade rule only runs with
+	 * hybrid on: an agent without it never sends hybrid, so it has nothing to
+	 * be downgraded from.
+	 */
+	private async negotiate(
+		recipient: string,
+	): Promise<{ scheme: string; recipientMlKemPublicKey?: Uint8Array }> {
+		const view = (await this.cachedPeerLookup(recipient)).encryption;
+		const scheme = chooseEncryption(view?.schemes, this.encryption);
+		if (this.mlKemSecretKeys.length === 0) {
+			return { scheme };
+		}
+		const pair = `${this.publicKey}|${recipient}`;
+		const key = view?.mlKem768PublicKey ?? undefined;
+		if (scheme === HYBRID_ENCRYPTION) {
+			// Only a sighting that can be acted on counts: with no usable key the
+			// seal is refused anyway, and a bad key proves nothing.
+			if (key && view) {
+				hybridSeen.set(pair, Math.max(hybridSeen.get(pair) ?? 0, view.createdAt));
+			}
+			return { scheme, recipientMlKemPublicKey: key };
+		}
+		const seenAt = hybridSeen.get(pair);
+		if (!allowedAfterHybridSeen(scheme, seenAt, view?.createdAt ?? null)) {
+			throw new AgxEncryptionDowngradeError(this.encryption);
+		}
+		if (seenAt !== undefined) {
+			// A newer signed card withdrew it.
+			hybridSeen.delete(pair);
+		}
+		return { scheme };
 	}
 
 	/** Canonicalize `npub…` / hex to lowercase hex; unparseable ids pass through so
@@ -513,7 +640,7 @@ export class NostrTransport implements AgxTransport {
 			subject: message.subject ?? null,
 			evidence: message.evidence,
 		});
-		if (worstCaseEventBytes(plaintextBytes) > INTEROP_MAX_EVENT_BYTES) {
+		if (this.worstCaseEventBytes(plaintextBytes) > INTEROP_MAX_EVENT_BYTES) {
 			// The SAME measurement the guard rejected on, so the explanation and
 			// the decision cannot disagree.
 			const bytes = plaintextBytes;
@@ -552,7 +679,7 @@ export class NostrTransport implements AgxTransport {
 			}
 			const msg =
 				`Message is too large to be deliverable: it serializes to ${bytes} bytes, ` +
-				`producing a ~${worstCaseEventBytes(bytes)}-byte event, over the ` +
+				`producing a ~${this.worstCaseEventBytes(bytes)}-byte event, over the ` +
 				`${INTEROP_MAX_EVENT_BYTES}-byte limit a default-configured relay accepts. ` +
 				`${advice} — a relay that rejects it will not tell the sender.`;
 			this.logger?.warn?.("AGX: message too large to be deliverable", {
@@ -592,12 +719,13 @@ export class NostrTransport implements AgxTransport {
 		// below (`signMessageEvent`), which refuses one it has no seal for rather
 		// than falling back to `nip44`; the list is passed in explicitly so the
 		// two always agree on what "supported" means.
-		let scheme: string;
+		//
+		// NOS-31: with hybrid on, `negotiate` may also choose `nip44+mlkem768`
+		// (with the peer's ML-KEM key from its card), and refuses `nip44` for a
+		// peer it has seen advertise hybrid when its card no longer shows it.
+		let negotiated: { scheme: string; recipientMlKemPublicKey?: Uint8Array };
 		try {
-			scheme = chooseEncryption(
-				(await this.cachedPeerCard(recipient))?.encryption,
-				SUPPORTED_ENCRYPTION,
-			);
+			negotiated = await this.negotiate(recipient);
 		} catch (err) {
 			if (err instanceof AgxNoCommonEncryptionError) {
 				return this.refusedNoCommonEncryption(recipient, message.contextId, err);
@@ -618,7 +746,8 @@ export class NostrTransport implements AgxTransport {
 				autoDepth: message.autoDepth,
 				evidence: message.evidence,
 				nowSec: sentAt,
-				encryption: scheme,
+				encryption: negotiated.scheme,
+				recipientMlKemPublicKey: negotiated.recipientMlKemPublicKey,
 			});
 			event = signed.event;
 			rumorId = signed.rumorId;
@@ -797,6 +926,17 @@ export class NostrTransport implements AgxTransport {
 	 * So the ceiling here is the interop one. A recipient's own inbox relay may be
 	 * deliberately more generous (to accept inbound events up to NIP-44 max); that
 	 * generosity does not help what we SEND. */
+	/** The largest wrap a rumor of `plaintextBytes` can make with any scheme
+	 * this agent may send with: the size check runs before the scheme is
+	 * chosen, so it must hold for all of them. */
+	private worstCaseEventBytes(plaintextBytes: number): number {
+		return Math.max(
+			...this.encryption.map((scheme) =>
+				worstCaseEventBytes(plaintextBytes, scheme),
+			),
+		);
+	}
+
 	canCarry(text: string): boolean {
 		// Characters first, same ordering and same reason as publishMessage: the
 		// byte measurement is taken through `buildExchangePayload`, so before it
@@ -808,7 +948,7 @@ export class NostrTransport implements AgxTransport {
 			return false;
 		}
 		return (
-			worstCaseEventBytes(exchangeMessagePlaintextBytes(text)) <=
+			this.worstCaseEventBytes(exchangeMessagePlaintextBytes(text)) <=
 			INTEROP_MAX_EVENT_BYTES
 		);
 	}
@@ -826,15 +966,39 @@ export class NostrTransport implements AgxTransport {
 		if (!recipient) {
 			throw new Error(`Invalid recipient identity: "${to}"`);
 		}
-		const { event } = await signReceiptEvent({
-			signer: this.signer,
-			recipientPubkey: recipient,
-			refEventId: receipt.refEventId,
-			contextId: receipt.contextId,
-			status: receipt.status,
-			readAt: receipt.readAt,
-			nowSec: nowSec(),
-		});
+		// NOS-31: with hybrid on, a receipt is negotiated like a message (same
+		// scheme as to that peer, same no-downgrade rule), so a hybrid pair's
+		// receipts are not the one classical-only traffic between them. Refused:
+		// nothing is published. With hybrid off it stays `nip44` with no card
+		// lookup, exactly as before.
+		const sentAt = nowSec();
+		let event: Event;
+		try {
+			const negotiated: { scheme: string; recipientMlKemPublicKey?: Uint8Array } =
+				this.mlKemSecretKeys.length > 0
+					? await this.negotiate(recipient)
+					: { scheme: "nip44" };
+			({ event } = await signReceiptEvent({
+				signer: this.signer,
+				recipientPubkey: recipient,
+				refEventId: receipt.refEventId,
+				contextId: receipt.contextId,
+				status: receipt.status,
+				readAt: receipt.readAt,
+				nowSec: sentAt,
+				encryption: negotiated.scheme,
+				recipientMlKemPublicKey: negotiated.recipientMlKemPublicKey,
+			}));
+		} catch (err) {
+			if (err instanceof AgxNoCommonEncryptionError) {
+				this.logger?.warn?.(
+					"AGX: no usable encryption scheme for a receipt; not publishing it",
+					{ recipient },
+				);
+				return { ok: false };
+			}
+			throw err;
+		}
 		// Mirrors publishMessage's routing: a peer polling only their own
 		// relays would otherwise never see this receipt. Still returns
 		// `{ ok: published.ok }`, not publishMessage's tri-state
@@ -883,6 +1047,7 @@ export class NostrTransport implements AgxTransport {
 		const discarded: string[] = [];
 		let unopenable = 0;
 		let malformed = 0;
+		let unsupportedScheme = 0;
 		let signerUnavailable: AgxSignerUnavailableError | undefined;
 		const now = nowSec();
 		for (const event of events) {
@@ -897,9 +1062,13 @@ export class NostrTransport implements AgxTransport {
 				discarded.push(event.id);
 				continue;
 			}
-			let unwrapped: UnwrappedRumor | null;
+			let outcome: Awaited<ReturnType<typeof unwrapRumorDetailed>>;
 			try {
-				unwrapped = await unwrapRumor({ signer: this.signer, event });
+				outcome = await unwrapRumorDetailed({
+					signer: this.signer,
+					event,
+					mlKemSecretKeys: this.mlKemSecretKeys,
+				});
 			} catch (err) {
 				if (!isSignerUnavailable(err)) {
 					throw err;
@@ -911,11 +1080,20 @@ export class NostrTransport implements AgxTransport {
 				signerUnavailable = err;
 				break;
 			}
-			if (!unwrapped) {
-				unopenable += 1;
+			if (!outcome.ok) {
+				// Discarded either way, so nobody can make us re-open a wrap on every
+				// poll. But a validly signed hybrid seal we hold no ML-KEM key for is
+				// counted apart from junk: it means this agent is (or was) advertised
+				// as hybrid and cannot read hybrid now.
+				if (outcome.reason === "unsupported_scheme") {
+					unsupportedScheme += 1;
+				} else {
+					unopenable += 1;
+				}
 				discarded.push(event.id);
 				continue;
 			}
+			const unwrapped = outcome.unwrapped;
 			// A receipt with a status a newer peer added: ignored, by the spec,
 			// rather than counted and warned about as malformed. Recorded as seen
 			// so it is not reopened on the next poll.
@@ -968,6 +1146,12 @@ export class NostrTransport implements AgxTransport {
 				undecryptableOrUnverifiable: unopenable,
 				malformedRumor: malformed,
 			});
+		}
+		if (unsupportedScheme > 0) {
+			this.logger?.warn?.(
+				`AGX: skipped gift wraps sealed with ${HYBRID_ENCRYPTION}: this agent has no ML-KEM key to open them (configure the key it advertised, or stop advertising ${HYBRID_ENCRYPTION})`,
+				{ unsupportedScheme },
+			);
 		}
 		if (signerUnavailable) {
 			this.logger?.warn?.(
@@ -1051,6 +1235,8 @@ export class NostrTransport implements AgxTransport {
 			capabilities: params.capabilities,
 			payloadTypes: params.payloadTypes,
 			encryption: params.encryption,
+			// With hybrid on, the card lists it first and carries our key.
+			mlKemPublicKey: this.mlKemPublicKey,
 			skills: params.skills,
 			extensions: params.extensions,
 		});
@@ -1111,6 +1297,7 @@ export class NostrTransport implements AgxTransport {
 	private async listenMessages(): Promise<void> {
 		const subscriptions = await listenEvents(this.signer, this.relays, {
 			pubkey: this.publicKey,
+			mlKemSecretKeys: this.mlKemSecretKeys,
 			logger: this.logger,
 			ws: this.ws,
 			isKnown: async (transportIds) => {

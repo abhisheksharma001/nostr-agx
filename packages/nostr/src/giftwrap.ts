@@ -10,7 +10,13 @@ import {
 	type UnsignedEvent,
 	verifyEvent,
 } from "nostr-tools";
-import { AgxNoCommonEncryptionError } from "./encryption";
+import { AgxNoCommonEncryptionError, HYBRID_ENCRYPTION } from "./encryption";
+import {
+	AgxHybridInputError,
+	isHybridPayload,
+	openInner,
+	sealInner,
+} from "./hybrid";
 import { GIFT_WRAP_KIND, SEAL_KIND } from "./kinds";
 import { type AgxSigner, isSignerUnavailable } from "./signer";
 
@@ -218,6 +224,9 @@ export async function wrapRumor(params: {
 	 * in SPEC.md). Defaults to `nip44`, the only one this build can seal with; a
 	 * scheme it has no seal for is refused with {@link AgxNoCommonEncryptionError}. */
 	encryption?: string;
+	/** The recipient's ML-KEM-768 encapsulation key (1,184 bytes), from its
+	 * Agent Card. Needed by `nip44+mlkem768`, ignored by `nip44`. */
+	recipientMlKemPublicKey?: Uint8Array;
 }): Promise<Event> {
 	const seal = await params.signer.signEvent({
 		kind: SEAL_KIND,
@@ -228,6 +237,7 @@ export async function wrapRumor(params: {
 			params.signer,
 			params.recipientPubkey,
 			JSON.stringify(params.rumor),
+			params.recipientMlKemPublicKey,
 		),
 	});
 
@@ -279,17 +289,44 @@ async function sealContent(
 	signer: AgxSigner,
 	recipientPubkey: string,
 	rumorJson: string,
+	recipientMlKemPublicKey: Uint8Array | undefined,
 ): Promise<string> {
 	switch (scheme) {
 		case "nip44":
 			return signer.nip44Encrypt(recipientPubkey, rumorJson);
+		case HYBRID_ENCRYPTION: {
+			// Layout C: the hybrid payload IS the seal content; the signer only
+			// signs it (above). The classical half is the wrap's NIP-44 under a
+			// fresh one-time key (below), so the signer never sees the rumor.
+			// No key, or a key that fails FIPS 203's checks: refuse, never nip44.
+			if (!recipientMlKemPublicKey) {
+				throw new AgxNoCommonEncryptionError(SEALABLE);
+			}
+			const senderPubkey = await signer.getPublicKey();
+			try {
+				return sealInner({
+					senderPubkey,
+					recipientPubkey,
+					recipientMlKemPublicKey,
+					plaintext: rumorJson,
+				});
+			} catch (err) {
+				if (err instanceof AgxHybridInputError) {
+					throw new AgxNoCommonEncryptionError(SEALABLE);
+				}
+				throw err;
+			}
+		}
 		default:
 			// A new scheme adds its case here, in the same change that puts it in
-			// SUPPORTED_ENCRYPTION. The list in the error is what this build can
+			// the sender's list. The list in the error is what this build can
 			// really seal with.
-			throw new AgxNoCommonEncryptionError(["nip44"]);
+			throw new AgxNoCommonEncryptionError(SEALABLE);
 	}
 }
+
+/** The schemes {@link sealContent} has a seal for. */
+const SEALABLE: readonly string[] = Object.freeze([HYBRID_ENCRYPTION, "nip44"]);
 
 export interface UnwrappedRumor {
 	/** The sender, as proven by the seal's signature. */
@@ -324,29 +361,74 @@ function isRumor(value: unknown): value is Rumor {
 }
 
 /**
+ * Why {@link unwrapRumorDetailed} did not return a rumor.
+ *  - `unopenable`: it does not check out (cannot decrypt, bad signature, does
+ *    not open under our ML-KEM key, fails a rumor check). Junk: discard it.
+ *  - `unsupported_scheme`: a validly signed seal sealed with `nip44+mlkem768`,
+ *    and this agent holds no ML-KEM key to open it. Not junk: it says this
+ *    agent is (or was) advertised as hybrid and cannot read hybrid now. The
+ *    outcome carries nothing from the payload.
+ */
+export type UnwrapFailure = "unopenable" | "unsupported_scheme";
+
+export type UnwrapOutcome =
+	| { ok: true; unwrapped: UnwrappedRumor }
+	| { ok: false; reason: UnwrapFailure };
+
+const UNOPENABLE: UnwrapOutcome = Object.freeze({
+	ok: false,
+	reason: "unopenable",
+}) as UnwrapOutcome;
+
+/**
  * Open a gift wrap addressed to the signer. Null on anything that does not
  * check out, so one bad event cannot fail a poll. The one thing it throws is
  * an {@link AgxSignerUnavailableError} from the signer: that says nothing about
  * the wrap, and turning it into null would get a good wrap discarded for good.
  *
+ * See {@link unwrapRumorDetailed}, which this is, minus the reason.
+ */
+export async function unwrapRumor(params: {
+	signer: AgxSigner;
+	event: Event;
+	mlKemSecretKeys?: readonly Uint8Array[];
+}): Promise<UnwrappedRumor | null> {
+	const outcome = await unwrapRumorDetailed(params);
+	return outcome.ok ? outcome.unwrapped : null;
+}
+
+/**
+ * Open a gift wrap addressed to the signer, and say why not when it does not.
+ * Throws only the signer's {@link AgxSignerUnavailableError}.
+ *
  * The wrap's own signature is assumed already verified (the relay pool does it
  * on ingest). Beyond decrypting, this enforces what makes the result
  * trustworthy:
- *  - the seal is a validly signed kind 13;
+ *  - the seal is a validly signed kind 13, checked BEFORE its content is
+ *    decrypted (NIP-44: the outer signature "MUST be validated before
+ *    decrypting"), on both the nip44 and the hybrid path;
  *  - the rumor's claimed author IS the seal's signer — otherwise anyone could
  *    seal a rumor "from" someone else (the impersonation check NIP-59 requires);
  *  - the rumor's id is the hash of its contents, so it can be used as an
  *    identity;
  *  - the rumor names us in a `p` tag, so a wrap re-addressed to us cannot
  *    smuggle in a rumor meant for somebody else.
+ *
+ * A seal whose content is a `nip44+mlkem768` payload is opened locally with
+ * `mlKemSecretKeys` (the current key first, then any kept for a rotation
+ * overlap), never through the signer; otherwise the seal content is NIP-44 and
+ * goes through the signer as always.
  */
-export async function unwrapRumor(params: {
+export async function unwrapRumorDetailed(params: {
 	signer: AgxSigner;
 	event: Event;
-}): Promise<UnwrappedRumor | null> {
+	/** This agent's ML-KEM-768 decapsulation keys. None: hybrid seals come back
+	 * as `unsupported_scheme`. */
+	mlKemSecretKeys?: readonly Uint8Array[];
+}): Promise<UnwrapOutcome> {
 	const { event, signer } = params;
 	if (event.kind !== GIFT_WRAP_KIND) {
-		return null;
+		return UNOPENABLE;
 	}
 	try {
 		const me = await signer.getPublicKey();
@@ -354,43 +436,84 @@ export async function unwrapRumor(params: {
 			await signer.nip44Decrypt(event.pubkey, event.content),
 		) as Event;
 		if (seal?.kind !== SEAL_KIND || !verifyEvent(seal)) {
-			return null;
+			return UNOPENABLE;
 		}
-		const rumor: unknown = JSON.parse(
-			await signer.nip44Decrypt(seal.pubkey, seal.content),
-		);
+		let rumorJson: string;
+		if (isHybridPayload(seal.content)) {
+			const keys = params.mlKemSecretKeys ?? [];
+			if (keys.length === 0) {
+				return { ok: false, reason: "unsupported_scheme" };
+			}
+			const opened = openHybridSeal(seal, me, keys);
+			if (opened === null) {
+				return UNOPENABLE;
+			}
+			rumorJson = opened;
+		} else {
+			rumorJson = await signer.nip44Decrypt(seal.pubkey, seal.content);
+		}
+		const rumor: unknown = JSON.parse(rumorJson);
 		if (!isRumor(rumor)) {
-			return null;
+			return UNOPENABLE;
 		}
 		if (rumor.pubkey !== seal.pubkey) {
-			return null;
+			return UNOPENABLE;
 		}
 		const { id, ...unsigned } = rumor;
 		if (getEventHash(unsigned) !== id) {
-			return null;
+			return UNOPENABLE;
 		}
 		if (!rumor.tags.some((t) => t[0] === "p" && t[1] === me)) {
-			return null;
+			return UNOPENABLE;
 		}
 		return {
-			from: seal.pubkey,
-			rumor: {
-				id,
-				pubkey: rumor.pubkey,
-				created_at: rumor.created_at,
-				kind: rumor.kind,
-				tags: rumor.tags,
-				content: rumor.content,
+			ok: true,
+			unwrapped: {
+				from: seal.pubkey,
+				rumor: {
+					id,
+					pubkey: rumor.pubkey,
+					created_at: rumor.created_at,
+					kind: rumor.kind,
+					tags: rumor.tags,
+					content: rumor.content,
+				},
+				wrapId: event.id,
+				wrapCreatedAt: event.created_at,
 			},
-			wrapId: event.id,
-			wrapCreatedAt: event.created_at,
 		};
 	} catch (err) {
 		if (isSignerUnavailable(err)) {
 			throw err;
 		}
-		return null;
+		return UNOPENABLE;
 	}
+}
+
+/** The rumor JSON inside a verified hybrid seal, from the first of `keys` it
+ * opens under, or null. The sender bound into the payload is the seal's
+ * VERIFIED signer, and the recipient is us. Every failure (any
+ * `AgxHybridOpenError`, or an `AgxHybridInputError` such as a seal pubkey in
+ * the wrong case) is the same null: nothing about which check failed leaves
+ * this function. */
+function openHybridSeal(
+	seal: Event,
+	me: string,
+	keys: readonly Uint8Array[],
+): string | null {
+	for (const recipientMlKemSecretKey of keys) {
+		try {
+			return openInner({
+				senderPubkey: seal.pubkey,
+				recipientPubkey: me,
+				recipientMlKemSecretKey,
+				payload: seal.content,
+			});
+		} catch {
+			// Try the next key; a wrong key and a bad payload look the same.
+		}
+	}
+	return null;
 }
 
 /** The NIP-40 `expiration` of an event, or null when it carries none. */
