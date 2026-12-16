@@ -160,8 +160,8 @@ export function writePrivateJson(
 	path: string,
 	value: unknown,
 	options?: PrivateWriteOptions,
-): void {
-	writePrivateText(path, `${JSON.stringify(value, null, 2)}\n`, options);
+): boolean {
+	return writePrivateText(path, `${JSON.stringify(value, null, 2)}\n`, options);
 }
 
 export interface PrivateWriteOptions {
@@ -171,10 +171,19 @@ export interface PrivateWriteOptions {
 	 * with the machine, turns this off.
 	 */
 	sync?: boolean;
+	/**
+	 * Asked just before the rename, after the data is on disk. When it returns
+	 * false the write is given up: the temp file is removed, `path` is left as
+	 * it is, and the write returns false. A writer that holds a lock uses this
+	 * to avoid renaming over a newer file after its lock was taken from it.
+	 */
+	beforeRename?: () => boolean;
 }
 
 /**
- * Atomic, private write of text (JSON-lines files use this directly).
+ * Atomic, private write of text (JSON-lines files use this directly). True
+ * when the file was renamed into place, false only when `beforeRename` gave
+ * the write up.
  *
  * The temp name is unique per write, so two processes writing the same file
  * (two `agx login` runs finishing together) never share, and tear, one temp
@@ -183,8 +192,8 @@ export interface PrivateWriteOptions {
 export function writePrivateText(
 	path: string,
 	text: string,
-	{ sync = true }: PrivateWriteOptions = {},
-): void {
+	{ sync = true, beforeRename }: PrivateWriteOptions = {},
+): boolean {
 	ensureDir(dirname(path));
 	const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
@@ -199,7 +208,12 @@ export function writePrivateText(
 				closeSync(fd);
 			}
 		}
+		if (beforeRename && !beforeRename()) {
+			rmSync(tmp, { force: true });
+			return false;
+		}
 		renameSync(tmp, path);
+		return true;
 	} catch (error) {
 		rmSync(tmp, { force: true });
 		throw error;

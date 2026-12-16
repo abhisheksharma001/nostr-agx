@@ -56,9 +56,11 @@ import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./
  * lock older than {@link LOCK_STALE_MS} (left by a process that died) is taken
  * over by renaming it aside and checking it is the one seen (review m-g).
  * A holder that stalls past that age can overlap with the next writer, whose
- * file can replace ours; `record` therefore reads the file again after its
- * rename, still under the lock, and writes once more if the sighting is gone
- * (see `record`). Two writers can still race that read.
+ * file can replace ours, or whose lock takeover leaves our file stale;
+ * `record` therefore checks just before its rename that the lock still holds
+ * its token (else it does not rename and tries again under a fresh lock), and
+ * reads the file again after the rename, writing once more if the sighting is
+ * gone (see `record`). Two writers can still race those checks.
  *
  * Like the key file, a file other users can read is refused: it lists who this
  * agent talks to.
@@ -131,8 +133,10 @@ function takeOverStale(lockPath: string, token: string): boolean {
 }
 
 /** Run `fn` holding `lockPath` (O_EXCL create with a random token; released
- * only while it still holds that token). */
-function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
+ * only while it still holds that token). `fn` is given `held`, which says
+ * whether the lock file still holds this token: false once another process
+ * took the lock over (it looked stale) or removed it. */
+function withLock<T>(lockPath: string, timeoutMs: number, fn: (held: () => boolean) => T): T {
 	ensureDir(dirname(lockPath));
 	const deadline = Date.now() + timeoutMs;
 	const token = randomBytes(16).toString("hex");
@@ -151,8 +155,15 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
 			} finally {
 				closeSync(fd);
 			}
+			const held = (): boolean => {
+				try {
+					return readFileSync(lockPath, "utf8") === token;
+				} catch {
+					return false;
+				}
+			};
 			try {
-				return fn();
+				return fn(held);
 			} finally {
 				// A lock that is gone or taken over must not turn a good write
 				// into a failure, nor be removed from its new holder.
@@ -231,16 +242,25 @@ export function fileHybridSeenStore(
 		return { tiers: { peers: parsed.data.peers, answered: parsed.data.answered ?? {} }, keys };
 	};
 
-	const write = (tiers: SightingTiers, keys: Map<string, LearnedKey>): void => {
+	/** True when the file was written; false when `beforeRename` gave it up. */
+	const write = (
+		tiers: SightingTiers,
+		keys: Map<string, LearnedKey>,
+		beforeRename?: () => boolean,
+	): boolean => {
 		const keyEntries = [...keys].map(
 			([peer, { key, at }]) => [peer, { ek: mlKemPublicKeyToBase64(key), at }] as const,
 		);
-		writePrivateJson(path, {
-			version: 1,
-			peers: tiers.peers,
-			...(Object.keys(tiers.answered).length > 0 ? { answered: tiers.answered } : {}),
-			...(keyEntries.length > 0 ? { keys: Object.fromEntries(keyEntries) } : {}),
-		});
+		return writePrivateJson(
+			path,
+			{
+				version: 1,
+				peers: tiers.peers,
+				...(Object.keys(tiers.answered).length > 0 ? { answered: tiers.answered } : {}),
+				...(keyEntries.length > 0 ? { keys: Object.fromEntries(keyEntries) } : {}),
+			},
+			beforeRename ? { beforeRename } : undefined,
+		);
 	};
 
 	return {
@@ -254,32 +274,45 @@ export function fileHybridSeenStore(
 			if (!isSightingTime(createdAt)) {
 				return false;
 			}
-			return withLock(lockPath, lockTimeoutMs, () => {
-				const answered = opts?.answered === true;
-				// A holder that stalled past LOCK_STALE_MS can overlap with the next
-				// writer, whose file can replace ours. So after the rename the file
-				// is read again, still under the lock, and the sighting must be
-				// there (the same or a newer time: a sighting is never weakened).
-				// If not, merge with what is there now and write once more.
-				for (let attempt = 0; attempt < 2; attempt++) {
+			const answered = opts?.answered === true;
+			// A holder that stalled past LOCK_STALE_MS can overlap with the next
+			// writer, whose write can then be lost in two ways, so a write is
+			// given at most two tries, each under a lock of its own:
+			//  - Just before the rename it checks the lock file still holds our
+			//    token. If another writer took the lock over, our file is stale
+			//    (we read before it wrote): it is not renamed, and the next try
+			//    reads again, merges and writes under a fresh lock.
+			//  - After the rename the file is read again, still under the lock,
+			//    and the sighting must be there (the same or a newer time: a
+			//    sighting is never weakened); if another writer's file replaced
+			//    ours, the next try merges and writes again.
+			// Two writers can still race between the token check and the rename,
+			// or the re-read; and the re-read cannot see an entry we never read.
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const outcome = withLock(lockPath, lockTimeoutMs, (held) => {
 					const { tiers, keys } = read();
 					const before = JSON.stringify(tiers);
 					if (!recordInTiers(tiers, peer, createdAt, answered, maxPeers, maxAnswered)) {
-						return false;
+						return "full";
 					}
 					if (JSON.stringify(tiers) === before) {
-						return true;
+						return "saved";
 					}
-					write(tiers, keys);
+					if (!write(tiers, keys, held)) {
+						return "again";
+					}
 					const saved = sightingInTiers(tiers, peer);
 					// Nothing to check when this write itself dropped the peer
 					// (an answered tier at its cap).
-					if (saved === undefined || (sightingInTiers(read().tiers, peer) ?? -1) >= saved) {
-						return true;
-					}
+					return saved === undefined || (sightingInTiers(read().tiers, peer) ?? -1) >= saved
+						? "saved"
+						: "again";
+				});
+				if (outcome !== "again") {
+					return outcome === "saved";
 				}
-				throw new Error("the hybrid-seen file was overwritten by another agx process");
-			});
+			}
+			throw new Error("the hybrid-seen file was overwritten by another agx process");
 		},
 		recordKey(peer, key, at) {
 			if (!isSightingTime(at) || !/^[0-9a-f]{64}$/.test(peer)) {
