@@ -55,6 +55,13 @@ import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./
  * holds a random token: it is released only while it still holds ours, and a
  * lock older than {@link LOCK_STALE_MS} (left by a process that died) is taken
  * over by renaming it aside and checking it is the one seen (review m-g).
+ * A holder that stalls past that age can overlap with the next writer, whose
+ * file can replace ours, or whose lock takeover leaves our file stale. Every
+ * writer therefore checks just before its rename that the lock still holds its
+ * token (else it does not rename and tries again under a fresh lock), and
+ * `record` also reads the file again after the rename, writing once more if
+ * the sighting is gone (see `tryTwice`). Two writers can still race those
+ * checks.
  *
  * Like the key file, a file other users can read is refused: it lists who this
  * agent talks to.
@@ -127,8 +134,10 @@ function takeOverStale(lockPath: string, token: string): boolean {
 }
 
 /** Run `fn` holding `lockPath` (O_EXCL create with a random token; released
- * only while it still holds that token). */
-function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
+ * only while it still holds that token). `fn` is given `held`, which says
+ * whether the lock file still holds this token: false once another process
+ * took the lock over (it looked stale) or removed it. */
+function withLock<T>(lockPath: string, timeoutMs: number, fn: (held: () => boolean) => T): T {
 	ensureDir(dirname(lockPath));
 	const deadline = Date.now() + timeoutMs;
 	const token = randomBytes(16).toString("hex");
@@ -147,8 +156,15 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
 			} finally {
 				closeSync(fd);
 			}
+			const held = (): boolean => {
+				try {
+					return readFileSync(lockPath, "utf8") === token;
+				} catch {
+					return false;
+				}
+			};
 			try {
-				return fn();
+				return fn(held);
 			} finally {
 				// A lock that is gone or taken over must not turn a good write
 				// into a failure, nor be removed from its new holder.
@@ -227,16 +243,50 @@ export function fileHybridSeenStore(
 		return { tiers: { peers: parsed.data.peers, answered: parsed.data.answered ?? {} }, keys };
 	};
 
-	const write = (tiers: SightingTiers, keys: Map<string, LearnedKey>): void => {
+	/** True when the file was written; false when `beforeRename` gave it up. */
+	const write = (
+		tiers: SightingTiers,
+		keys: Map<string, LearnedKey>,
+		beforeRename?: () => boolean,
+	): boolean => {
 		const keyEntries = [...keys].map(
 			([peer, { key, at }]) => [peer, { ek: mlKemPublicKeyToBase64(key), at }] as const,
 		);
-		writePrivateJson(path, {
-			version: 1,
-			peers: tiers.peers,
-			...(Object.keys(tiers.answered).length > 0 ? { answered: tiers.answered } : {}),
-			...(keyEntries.length > 0 ? { keys: Object.fromEntries(keyEntries) } : {}),
-		});
+		return writePrivateJson(
+			path,
+			{
+				version: 1,
+				peers: tiers.peers,
+				...(Object.keys(tiers.answered).length > 0 ? { answered: tiers.answered } : {}),
+				...(keyEntries.length > 0 ? { keys: Object.fromEntries(keyEntries) } : {}),
+			},
+			beforeRename ? { beforeRename } : undefined,
+		);
+	};
+
+	/** What a try returns to ask for another one. */
+	const AGAIN = Symbol("again");
+
+	/**
+	 * Run `attempt` under the lock, and again under a new lock if it returns
+	 * {@link AGAIN}: at most two tries in all, then the same throw for every
+	 * writer (the transport logs it and keeps the sighting in memory). A holder
+	 * that stalled past LOCK_STALE_MS can overlap with the next writer, and
+	 * renaming its whole stale file over the newer one would lose that writer's
+	 * entries. So a try that wrote hands `write` the `held` it was given, which
+	 * checks just before the rename that the lock file still holds this try's
+	 * token; if not, nothing is renamed and the next try reads again and applies
+	 * its change to what is on disk now. Two writers can still race between that
+	 * check and the rename.
+	 */
+	const tryTwice = <T>(attempt: (held: () => boolean) => T | typeof AGAIN): T => {
+		for (let tries = 0; tries < 2; tries++) {
+			const outcome = withLock(lockPath, lockTimeoutMs, attempt);
+			if (outcome !== AGAIN) {
+				return outcome;
+			}
+		}
+		throw new Error("the hybrid-seen file was overwritten by another agx process");
 	};
 
 	return {
@@ -250,35 +300,48 @@ export function fileHybridSeenStore(
 			if (!isSightingTime(createdAt)) {
 				return false;
 			}
-			return withLock(lockPath, lockTimeoutMs, () => {
+			const answered = opts?.answered === true;
+			return tryTwice((held) => {
 				const { tiers, keys } = read();
 				const before = JSON.stringify(tiers);
-				const answered = opts?.answered === true;
 				if (!recordInTiers(tiers, peer, createdAt, answered, maxPeers, maxAnswered)) {
 					return false;
 				}
-				if (JSON.stringify(tiers) !== before) {
-					write(tiers, keys);
+				if (JSON.stringify(tiers) === before) {
+					return true;
 				}
-				return true;
+				if (!write(tiers, keys, held)) {
+					return AGAIN;
+				}
+				// A second guard, for an overwrite that lands after our rename: the
+				// file is read again, still under the lock, and the sighting must be
+				// there (the same or a newer time: a sighting is never weakened);
+				// if another writer's file replaced ours, the next try merges and
+				// writes again. The re-read cannot see an entry this writer never
+				// read. Nothing to check when this write itself dropped the peer
+				// (an answered tier at its cap).
+				const saved = sightingInTiers(tiers, peer);
+				return saved === undefined || (sightingInTiers(read().tiers, peer) ?? -1) >= saved
+					? true
+					: AGAIN;
 			});
 		},
 		recordKey(peer, key, at) {
 			if (!isSightingTime(at) || !/^[0-9a-f]{64}$/.test(peer)) {
 				return;
 			}
-			withLock(lockPath, lockTimeoutMs, () => {
+			tryTwice((held) => {
 				const { tiers, keys } = read();
 				if ((keys.get(peer)?.at ?? -1) >= at) {
 					return;
 				}
 				keys.set(peer, { key, at });
 				dropOldestKeys(keys, maxKeys);
-				write(tiers, keys);
+				return write(tiers, keys, held) ? undefined : AGAIN;
 			});
 		},
 		forget(peer, newerThan) {
-			withLock(lockPath, lockTimeoutMs, () => {
+			tryTwice((held) => {
 				const { tiers, keys } = read();
 				const key = keys.get(peer);
 				const dropKey = key !== undefined && newerThan > key.at;
@@ -289,7 +352,7 @@ export function fileHybridSeenStore(
 				if (dropKey) {
 					keys.delete(peer);
 				}
-				write(tiers, keys);
+				return write(tiers, keys, held) ? undefined : AGAIN;
 			});
 		},
 	};

@@ -157,7 +157,8 @@ export function ensureDir(dir: string): void {
 }
 
 /** Atomic, private write. Used for every file under `~/.agx`. Returns false
- * only with `onlyIfAbsent`, when the file was already there and was left alone. */
+ * only with `onlyIfAbsent`, when the file was already there and was left alone,
+ * or when `beforeRename` gave the write up. */
 export function writePrivateJson(
 	path: string,
 	value: unknown,
@@ -181,20 +182,28 @@ export interface PrivateWriteOptions {
 	 * write" would let two runs overwrite each other.
 	 */
 	onlyIfAbsent?: boolean;
+	/**
+	 * Asked just before the rename, after the data is on disk. When it returns
+	 * false the write is given up: the temp file is removed, `path` is left as
+	 * it is, and the write returns false. A writer that holds a lock uses this
+	 * to avoid renaming over a newer file after its lock was taken from it.
+	 */
+	beforeRename?: () => boolean;
 }
 
 /**
- * Atomic, private write of text (JSON-lines files use this directly).
+ * Atomic, private write of text (JSON-lines files use this directly). True
+ * when the file was written; false only when `beforeRename` gave the write up
+ * or, with `onlyIfAbsent`, when the file was already there.
  *
  * The temp name is unique per write, so two processes writing the same file
  * (two `agx login` runs finishing together) never share, and tear, one temp
  * file. A failed write removes its temp file rather than leaving it behind.
- * Returns true when the file was written; false only with `onlyIfAbsent`.
  */
 export function writePrivateText(
 	path: string,
 	text: string,
-	{ sync = true, onlyIfAbsent = false }: PrivateWriteOptions = {},
+	{ sync = true, onlyIfAbsent = false, beforeRename }: PrivateWriteOptions = {},
 ): boolean {
 	ensureDir(dirname(path));
 	const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
@@ -209,6 +218,10 @@ export function writePrivateText(
 			} finally {
 				closeSync(fd);
 			}
+		}
+		if (beforeRename && !beforeRename()) {
+			rmSync(tmp, { force: true });
+			return false;
 		}
 		if (onlyIfAbsent) {
 			try {

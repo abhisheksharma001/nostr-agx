@@ -5,7 +5,11 @@ import { toNpub } from "./address";
 import { HYBRID_ENCRYPTION } from "./encryption";
 import { MLKEM768_PUBLIC_KEY_BYTES } from "./hybrid";
 import { CARD_KIND, RELAY_LIST_KIND } from "./kinds";
-import { fetchByAuthor, fetchByAuthorWithStatus } from "./relay-pool";
+import {
+	fetchByAuthor,
+	fetchByAuthorWithStatus,
+	type RelayWebSocketSelector,
+} from "./relay-pool";
 import type { AgxSigner } from "./signer";
 import { assertPublicUrl } from "./ssrf";
 import {
@@ -239,6 +243,11 @@ export interface ResolvedPeerRelays {
 	 * a remote-DNS SOCKS proxy must pin these; otherwise the proxy can resolve
 	 * the hostname again to a tailnet/private address (DNS rebinding). */
 	pins: Map<string, string[]>;
+	/** The relays among `relays` that the peer writes to: marked `write`, or not
+	 * marked at all (NIP-65: no marker means both). NIP-65 says to download
+	 * events FROM a user, such as its Agent Card, from these. Absent from a
+	 * resolver that does not report it, which reads as none. */
+	outbox?: string[];
 }
 
 /** Resolve a peer's advertised relays (NIP-65). SSRF-guarded (public `wss://`)
@@ -270,8 +279,17 @@ export async function resolvePeerRelaysWithPins(
 	// thousands of failing `r` tags can't fan out into thousands of DNS lookups.
 	const candidates: string[] = [];
 	const seen = new Set<string>();
+	// URLs a tag marks `write` or leaves unmarked (a URL listed twice counts
+	// once, as outbox if either tag says so). Any other marker is not outbox.
+	const writes = new Set<string>();
 	for (const t of latest.tags) {
-		if (t[0] !== "r" || typeof t[1] !== "string" || seen.has(t[1])) {
+		if (t[0] !== "r" || typeof t[1] !== "string") {
+			continue;
+		}
+		if (t[2] === undefined || t[2] === "write") {
+			writes.add(t[1]);
+		}
+		if (seen.has(t[1])) {
 			continue;
 		}
 		seen.add(t[1]);
@@ -301,7 +319,7 @@ export async function resolvePeerRelaysWithPins(
 		const existing = pins.get(host);
 		pins.set(host, existing ? [...existing, ...check.addresses] : check.addresses);
 	}
-	return { relays: safe, pins };
+	return { relays: safe, pins, outbox: safe.filter((url) => writes.has(url)) };
 }
 
 /** Resolve only the URLs. Kept for callers that do not dial through a proxy. */
@@ -353,6 +371,9 @@ export async function resolvePeerCardWithStatus(
 		/** Also return the card's encryption fields, read on their own (see
 		 * {@link parsePeerEncryption}). */
 		withEncryption?: boolean;
+		/** Picks the socket per relay: for a peer's own relays, which a relay
+		 * proxy must not resolve a second time. */
+		wsForRelay?: RelayWebSocketSelector;
 	},
 ): Promise<{
 	card: PeerCard | null;
@@ -377,6 +398,7 @@ export async function resolvePeerCardWithStatus(
 		limit: 1,
 		signer,
 		ws,
+		...(options?.wsForRelay ? { wsForRelay: options.wsForRelay } : {}),
 	});
 	return {
 		card: parsePeerCard(events[0]),

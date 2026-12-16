@@ -148,6 +148,27 @@ function nowSec(): number {
  * peer) into one, without risking a long-stale routing table. */
 const PEER_CACHE_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * How many of a peer's own write relays are asked for its Agent Card when the
+ * sender's relays have none (NOS-31 limit fix B). PROVISIONAL: NIP-65 asks
+ * clients to keep a list to 2-4 relays per category, so three covers the
+ * first of a normal list while one dial each stays a small fan-out. The
+ * relays were vetted (public `wss://` only) when the list was resolved.
+ */
+const MAX_PEER_CARD_RELAYS = 3;
+
+/** A relay URL in one spelling, to tell whether a peer's relay is one the
+ * sender already asked. */
+function relayKey(url: string): string {
+	try {
+		return new URL(url).href;
+	} catch {
+		return url;
+	}
+}
+
+type CardStatus = Awaited<ReturnType<typeof resolvePeerCardWithStatus>>;
+
 interface CacheEntry<T> {
 	value: T;
 	expires: number;
@@ -498,13 +519,25 @@ export class NostrTransport implements AgxTransport {
 		if (hit && hit.expires > Date.now()) {
 			return hit.value;
 		}
-		const status = await resolvePeerCardWithStatus(
+		let status = await resolvePeerCardWithStatus(
 			pubkey,
 			this.relays,
 			this.signer,
 			this.ws,
 			{ withEncryption: true },
 		).catch(() => null);
+		// NOS-31 limit fix B: a card the sender's relays do not have may sit on the
+		// peer's own relays. Only with hybrid on: that is who can act on a card
+		// found late (to seal to its key, or to keep a no-downgrade promise).
+		if (
+			!own &&
+			this.#mlKemSecretKeys.length > 0 &&
+			status !== null &&
+			status.card === null &&
+			!status.encryption
+		) {
+			status = await this.cardFromPeerRelays(pubkey, status);
+		}
 		const card = status?.card ?? null;
 		// A resolver that reports no separate encryption view (an older or a
 		// substituted one) is read from the card, which carries no key.
@@ -540,6 +573,55 @@ export class NostrTransport implements AgxTransport {
 			});
 		}
 		return value;
+	}
+
+	/**
+	 * The sender's relays had no card for `pubkey` (`ours`): ask the relays the
+	 * PEER writes to. NIP-65 says to download events from a user, such as its
+	 * card, from that user's write relays
+	 * (https://github.com/nostr-protocol/nips/blob/master/65.md). The peer's
+	 * relay list comes from the cache `publishMessage` fills beside this lookup,
+	 * so a cold send does not ask for it twice in the usual case. Its relays are
+	 * public `wss://` only, and at most {@link MAX_PEER_CARD_RELAYS} of those
+	 * the sender did not ask already are dialled, on the socket chosen for peer
+	 * relays. A card comes back only if the peer signed it, as from any relay.
+	 *
+	 * The budget is one more round of the same lookup (each relay 8 s to connect
+	 * and 8 s to answer, relays in parallel), and only when the first found
+	 * nothing; the answer is cached for the same window as any other. The result
+	 * counts as complete only when every relay asked in both rounds answered.
+	 */
+	private async cardFromPeerRelays(
+		pubkey: string,
+		ours: CardStatus,
+	): Promise<CardStatus> {
+		const { outbox } = await this.cachedPeerRelays(pubkey);
+		const asked = new Set(this.relays.map(relayKey));
+		const relays = (outbox ?? [])
+			.filter((url) => !asked.has(relayKey(url)))
+			.slice(0, MAX_PEER_CARD_RELAYS);
+		if (relays.length === 0) {
+			return ours;
+		}
+		const theirs = await resolvePeerCardWithStatus(
+			pubkey,
+			relays,
+			this.signer,
+			this.ws,
+			{
+				withEncryption: true,
+				wsForRelay: (url) => this.webSocketForRelay(url),
+			},
+		).catch(() => null);
+		if (theirs === null) {
+			return { ...ours, complete: false };
+		}
+		return {
+			card: theirs.card,
+			reachable: ours.reachable || theirs.reachable,
+			encryption: theirs.encryption ?? null,
+			complete: ours.complete !== false && theirs.complete !== false,
+		};
 	}
 
 	/**

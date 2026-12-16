@@ -100,6 +100,15 @@ its own, ordered from strongest to weakest.
   **every** relay it asked answered: a "none" from the relays that answered first may just mean the
   one holding the card was slow, and keeping it would send `nip44` to a first contact (or refuse a
   peer seen with hybrid) for the whole window after the card is back.
+- Where the card is asked. A sender asks its own relays. A sender with hybrid on whose own relays
+  have no card for the peer also asks the peer's own relays: those that the peer's NIP-65 relay list
+  (kind `10002`, signed by the peer) marks `write` or leaves unmarked, since NIP-65 says to read
+  events from a user on that user's write relays. Reference: at most 3 of them, in the order listed,
+  skipping any the sender already asked; only public `wss://` hosts, the same check as for any relay
+  a peer advertises; the list and the card are accepted only when signed by the peer. It is one more
+  round of the same lookup (each relay gets 8 s to connect and 8 s to answer, relays in parallel),
+  made only when the first found nothing, and its answer is cached like any other. A sender with
+  hybrid off asks its own relays only.
 - A scheme the sender lists but has no way to apply **MUST** fail the same way as no common scheme
   (it **MUST NOT** be replaced by a weaker one). In the reference implementation the scheme chosen is
   what builds the seal, and a scheme other than `nip44` and `nip44+mlkem768` is refused there, as is
@@ -129,7 +138,10 @@ Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` ex
 - A card that is unreadable in any other field was dropped whole, so it read as legacy even when it
   carried an `encryption` list. Addressed: the encryption fields are read on their own (below).
 - The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
-  card sits elsewhere reads as legacy. Still open.
+  card sits elsewhere reads as legacy. Addressed in part, for a sender with hybrid on: when its own
+  relays have no card, it also asks the peer's own write relays ("Where the card is asked", above).
+  A sender with hybrid off asks its own relays only, so for it a card that sits elsewhere still reads
+  as legacy.
 - Receipts (`3839`) were not covered and travelled as `nip44`. Addressed for an agent with hybrid on:
   its receipts are negotiated like messages. An agent with hybrid off still sends them as `nip44`.
 
@@ -193,7 +205,22 @@ Limits of this rule:
   still holds that token; a lock older than 10 s (its holder died, or stalled that long) is taken
   over by renaming it aside and checking it is the one seen. A holder that stalls past 10 s can then
   overlap with the next writer, and one of the two writes may be lost (never torn: each write renames
-  a whole file); a lost sighting is saved again on the next card read or send.
+  a whole file). To catch that, every write of the file (a sighting, a learned key, a forget) has two
+  tries, each under a lock of its own, and checks just before its rename that the lock file still
+  holds its own token. If another writer took the lock over, its file is stale (it read before that
+  writer wrote, so it can be missing a newer sighting that writer saved), so it is not renamed, and
+  the next try reads again, applies its change to what is there now and writes. The write of a
+  sighting also reads the file again after its rename, still holding the lock, and checks that the
+  sighting is there (the same or a newer time; a sighting is never weakened); if another writer's file
+  replaced it, the next try merges and writes again. A key or a forget has no check after the rename.
+  If the second try fails a check too, the write is not saved (it is logged and kept in memory), as
+  when the lock times out. What is left: the token check and the rename are two steps, so a writer
+  that takes the lock over and finishes in the gap between them is still overwritten, by any of the
+  three writers; the re-read after a sighting's rename cannot see an entry its writer never read, so
+  an overwrite that lands after it is not caught; a key or a forget is not read back after its rename,
+  so an overwrite of its own change is not caught (a lost key means a reply needs the card again; a
+  lost forget leaves the peer protected); and two writers can race any of these checks. A sighting
+  lost in any of these ways is saved again on the next card read or send to that peer.
 - An agent that answers any peer (for example `authorize: "accept-all"`) lets anyone fill the
   answered tier with requests from fresh keys; that pushes out older answered peers (back to
   first-contact protection), never card sightings. A denied request gets no answer and saves nothing;
@@ -208,8 +235,15 @@ Limits of this rule:
   bounded list as inbound sightings, 4,096 peers, oldest dropped); a saved key may be dropped when
   the store's key cap is reached (reference 1,000, oldest first), and a later reply then needs the
   card again. Dropping a key is never a downgrade: the sighting stays.
-- The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
-  card sits elsewhere reads as legacy.
+- A sender with hybrid on asks the peer's own relays for a card only when its own relays have none,
+  and only up to 3 of the peer's write relays (the first 3 it lists). So a card on a later relay is
+  not found, and a card on the sender's relays that is older, or lists no hybrid, hides a newer one
+  that sits only on the peer's relays. A party that controls every relay asked (the sender's, and the
+  peer's write relays), or that keeps the peer's relay list off the sender's relays so there is
+  nothing more to ask, can still hide the card: trust on first use still stands. A relay list that
+  could not be read is remembered as empty for the cache window (as for routing), so the peer's
+  relays are not asked for the card in that window. A sender with hybrid off asks its own relays
+  only.
 - Receipts (`3839`) from an agent with hybrid on are negotiated like messages (same scheme, same
   no-downgrade rule; a refused receipt is not published). An agent with hybrid off sends receipts as
   `nip44` and looks up no card for them, as before.
