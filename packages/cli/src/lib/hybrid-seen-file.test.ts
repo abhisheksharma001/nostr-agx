@@ -1,4 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	statSync,
+	unlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import {
 	generateMlKemKeyPair,
@@ -7,7 +17,7 @@ import {
 } from "@nostr-agx/nostr";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sandbox } from "../test/helpers.js";
-import { fileHybridSeenStore } from "./hybrid-seen-file.js";
+import { __lockForTests, fileHybridSeenStore } from "./hybrid-seen-file.js";
 import { hybridSeenPath } from "./paths.js";
 
 // NOS-31 part B fix round 1 (review M1): the CLI keeps the "this peer uses
@@ -203,5 +213,106 @@ describe("fileHybridSeenStore, keys learned from messages (fix round 3, review N
 			{ mode: 0o600 },
 		);
 		expect(() => fileHybridSeenStore("default").getKey?.(A)).toThrow(/not a valid agx hybrid-seen file/);
+	});
+});
+
+describe("fileHybridSeenStore, final polish: answered tier (review m-f)", () => {
+	it("keeps answered peers in their own tier, dropping the oldest, and never drops a card sighting", () => {
+		const store = fileHybridSeenStore("default", { maxPeers: 1, maxAnsweredPeers: 2 });
+		expect(store.record(A, 5)).toBe(true);
+		expect(store.record(B, 1, { answered: true })).toBe(true);
+		expect(store.record(C, 2, { answered: true })).toBe(true);
+		const D = "d".repeat(64);
+		expect(store.record(D, 3, { answered: true })).toBe(true);
+		const other = fileHybridSeenStore("default");
+		expect(other.get(A)).toBe(5);
+		expect(other.get(B)).toBeUndefined();
+		expect(other.get(C)).toBe(2);
+		expect(other.get(D)).toBe(3);
+		const disk = JSON.parse(readFileSync(hybridSeenPath("default"), "utf8")) as {
+			peers: Record<string, number>;
+			answered: Record<string, number>;
+		};
+		expect(disk.peers).toEqual({ [A]: 5 });
+		expect(disk.answered).toEqual({ [C]: 2, [D]: 3 });
+		// Full kept tier: a new card sighting is still refused, not evicted into.
+		expect(store.record("e".repeat(64), 1)).toBe(false);
+	});
+
+	it("moves an answered peer to the kept tier when its card is seen, and forgets both", () => {
+		const store = fileHybridSeenStore("default");
+		store.record(A, 7, { answered: true });
+		store.record(A, 3);
+		const disk = JSON.parse(readFileSync(hybridSeenPath("default"), "utf8")) as {
+			peers: Record<string, number>;
+			answered?: Record<string, number>;
+		};
+		expect(disk.peers).toEqual({ [A]: 7 });
+		expect(disk.answered ?? {}).toEqual({});
+		store.record(B, 4, { answered: true });
+		store.forget(B, 5);
+		expect(store.get(B)).toBeUndefined();
+	});
+});
+
+describe("fileHybridSeenStore, final polish: the lock (review m-g)", () => {
+	const lockPath = () => `${hybridSeenPath("default")}.lock`;
+
+	it("writes a random token into the lock", () => {
+		const seen: string[] = [];
+		for (let i = 0; i < 2; i++) {
+			__lockForTests.withLock(lockPath(), 50, () => {
+				seen.push(readFileSync(lockPath(), "utf8"));
+			});
+		}
+		expect(seen[0]).toMatch(/^[0-9a-f]{32}$/);
+		expect(seen[1]).toMatch(/^[0-9a-f]{32}$/);
+		expect(seen[0]).not.toBe(seen[1]);
+		expect(existsSync(lockPath())).toBe(false);
+	});
+
+	it("does not remove a lock another process took over while it held it", () => {
+		const out = __lockForTests.withLock(lockPath(), 50, () => {
+			writeFileSync(lockPath(), "f".repeat(32));
+			return 1;
+		});
+		expect(out).toBe(1);
+		expect(readFileSync(lockPath(), "utf8")).toBe("f".repeat(32));
+	});
+
+	it("reports a good write even when its lock is gone at release", () => {
+		const out = __lockForTests.withLock(lockPath(), 50, () => {
+			unlinkSync(lockPath());
+			return 7;
+		});
+		expect(out).toBe(7);
+	});
+
+	it("takes over a stale lock by renaming it, and leaves nothing behind", () => {
+		mkdirSync(dirname(lockPath()), { recursive: true });
+		writeFileSync(lockPath(), "0".repeat(32), { mode: 0o600 });
+		const old = new Date(Date.now() - 60_000);
+		utimesSync(lockPath(), old, old);
+		expect(__lockForTests.withLock(lockPath(), 50, () => 3)).toBe(3);
+		expect(readdirSync(dirname(lockPath())).filter((f) => f.includes(".lock"))).toEqual([]);
+	});
+
+	it("puts back a fresh lock it renamed by mistake (another waiter took over first)", () => {
+		mkdirSync(dirname(lockPath()), { recursive: true });
+		writeFileSync(lockPath(), "a".repeat(32), { mode: 0o600 });
+		// We saw a stale lock holding "0...0"; by the time we rename, it holds
+		// another waiter's fresh token.
+		expect(__lockForTests.takeOverStale(lockPath(), "0".repeat(32))).toBe(false);
+		expect(readFileSync(lockPath(), "utf8")).toBe("a".repeat(32));
+		expect(readdirSync(dirname(lockPath())).filter((f) => f.includes(".lock"))).toEqual([
+			"hybrid-seen.json.lock",
+		]);
+	});
+
+	it("takes over the stale lock it saw", () => {
+		mkdirSync(dirname(lockPath()), { recursive: true });
+		writeFileSync(lockPath(), "0".repeat(32), { mode: 0o600 });
+		expect(__lockForTests.takeOverStale(lockPath(), "0".repeat(32))).toBe(true);
+		expect(existsSync(lockPath())).toBe(false);
 	});
 });
