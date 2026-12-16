@@ -152,6 +152,25 @@ describe("parsing a peer's ML-KEM key from text", () => {
 		expect(atob).not.toHaveBeenCalled();
 	});
 
+	it("checks both coefficients of every 3 bytes, against q = 3,329 exactly", () => {
+		const withFirst3 = (b0: number, b1: number, b2: number) => {
+			const ek = senderKem.publicKey.slice();
+			ek[0] = b0;
+			ek[1] = b1;
+			ek[2] = b2;
+			return ek;
+		};
+		// (3,328, 3,328): both below q.
+		expect(isValidMlKem768PublicKey(withFirst3(0x00, 0x0d, 0xd0))).toBe(true);
+		// (3,329, 3,328) and (3,328, 3,329): one equals q.
+		expect(isValidMlKem768PublicKey(withFirst3(0x01, 0x0d, 0xd0))).toBe(false);
+		expect(isValidMlKem768PublicKey(withFirst3(0x00, 0x1d, 0xd0))).toBe(false);
+		// A bad coefficient at the end of the 1,152 checked bytes.
+		const last = senderKem.publicKey.slice();
+		last[1151] = 0xff;
+		expect(isValidMlKem768PublicKey(last)).toBe(false);
+	});
+
 	it("runs FIPS 203's modulus check (section 7.2) on the key", () => {
 		expect(isValidMlKem768PublicKey(senderKem.publicKey)).toBe(true);
 		expect(isValidMlKem768PublicKey(badModulusKey())).toBe(false);

@@ -959,6 +959,20 @@ describe("fix round 3: the requester's ML-KEM key travels in its hybrid message 
 		expect(sentHybrid()).toBe(true);
 	});
 
+	it("lets a card as new as the message decide (a tie is the card's)", async () => {
+		const secret = generateSecretKey();
+		const t = now() - 10;
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, msgKem.publicKey, t)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = legacyCard(t);
+		// Not newer than the sighting, so it cannot withdraw hybrid: refused.
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(false);
+	});
+
 	it("sends nip44 when a card newer than the message withdraws hybrid, and drops the key", async () => {
 		const secret = generateSecretKey();
 		const store = createMemoryHybridSeenStore();

@@ -184,6 +184,14 @@ describe("fileHybridSeenStore, keys learned from messages (fix round 3, review N
 		expect(store.getKey?.(C)?.at).toBe(2);
 	});
 
+	it("records a key under the same lock", () => {
+		const store = fileHybridSeenStore("default", { lockTimeoutMs: 50 });
+		store.record(A, 1);
+		writeFileSync(`${hybridSeenPath("default")}.lock`, "4242", { mode: 0o600 });
+		expect(() => store.recordKey?.(A, k1, 1)).toThrow(/locked/);
+		expect(fileHybridSeenStore("default").getKey?.(A)).toBeUndefined();
+	});
+
 	it("refuses a file whose key fails the card key's checks", () => {
 		const bad = k1.slice();
 		bad[0] = 0xff;
