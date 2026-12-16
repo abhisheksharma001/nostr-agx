@@ -224,11 +224,10 @@ describe("fix round 1 (review m4): the ML-KEM key's life", () => {
 	});
 });
 
-describe("fix round 2: what a requester without a card should know (review N1)", () => {
-	it("hybrid-key warns that replies need the published card", async () => {
+describe("fix round 3: a requester without a card is answered (review N1)", () => {
+	it("hybrid-key no longer warns that hybrid peers may refuse to reply", async () => {
 		const run = await agx("identity", "hybrid-key");
 		expect(run.code).toBe(0);
-		expect(run.stderr).toMatch(/Agent Card/);
-		expect(run.stderr).toMatch(/refuse/);
+		expect(run.stderr).not.toMatch(/refuse/);
 	});
 });

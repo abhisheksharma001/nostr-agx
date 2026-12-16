@@ -1,4 +1,4 @@
-import { AgxClient, AgxPublishRefusedError } from "@nostr-agx/core";
+import { AgxClient } from "@nostr-agx/core";
 import {
 	configureWebSocket,
 	generateKeypair,
@@ -7,6 +7,7 @@ import {
 	localSigner,
 	NostrTransport,
 	type NostrEvent,
+	unwrapRumorDetailed,
 } from "@nostr-agx/nostr";
 import { nip44 } from "nostr-tools";
 import WebSocket from "ws";
@@ -75,12 +76,17 @@ async function client(a: Agent): Promise<AgxClient> {
 	return c;
 }
 
-/** The seal content of every gift wrap on the relay addressed to `to`. */
-function sealsTo(to: Agent): string[] {
+/** Every gift wrap on the relay addressed to `to`. */
+function wrapsTo(to: Agent): NostrEvent[] {
 	return relay
 		.events()
 		.map((e) => e as unknown as NostrEvent)
-		.filter((e) => e.kind === 1059 && e.tags.some((t) => t[0] === "p" && t[1] === to.publicKey))
+		.filter((e) => e.kind === 1059 && e.tags.some((t) => t[0] === "p" && t[1] === to.publicKey));
+}
+
+/** The seal content of every gift wrap on the relay addressed to `to`. */
+function sealsTo(to: Agent): string[] {
+	return wrapsTo(to)
 		.map((wrap) => {
 			const seal = JSON.parse(
 				nip44.decrypt(wrap.content, nip44.getConversationKey(to.secretKey, wrap.pubkey)),
@@ -144,19 +150,24 @@ describe("hybrid on a real relay", () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		vi.setSystemTime(Date.now() + 11 * 60 * 1000);
 
+		// Fix round 3 (review N1): the requester learned the responder's key from
+		// its hybrid result, so it still sends hybrid, sealed to that key. Never
+		// nip44.
 		const direct = await requester.transport.publishMessage(responder.publicKey, { text: "hello?" });
-		expect(direct).toMatchObject({ ok: false, total: 0, code: "no_common_encryption" });
-		expect(direct.errors[0]).toMatch(/nip44\+mlkem768/);
+		expect(direct.ok).toBe(true);
+		expect(sealsTo(responder).length).toBeGreaterThan(0);
+		expect(sealsTo(responder).every(isHybrid)).toBe(true);
 
-		const caller = await client(requester);
-		await expect(
-			caller.request(responder.publicKey, "echo.upper", { text: "x" }, { timeoutMs: 5_000 }),
-		).rejects.toBeInstanceOf(AgxPublishRefusedError);
-		// Nothing was put on the relay for the responder.
-		expect(sealsTo(responder)).toEqual([]);
+		// A requester that never heard from the responder has no key for it, and
+		// refuses rather than falls back to nip44.
+		const fresh = await agent(true);
+		const before = sealsTo(responder).length;
+		expect((await fresh.transport.publishMessage(responder.publicKey, { text: "first" })).ok).toBe(false);
+		expect(sealsTo(responder).length).toBe(before);
+		await fresh.transport.stop();
 	}, 30_000);
 
-	it("a hybrid responder refuses, rather than sends nip44, a result to a hybrid requester whose card is hidden (review T4)", async () => {
+	it("a hybrid requester that never published a card gets its result and receipt, both hybrid (review N1)", async () => {
 		const requester = await agent(true);
 		const responder = await agent(true);
 		const server = await client(responder);
@@ -164,16 +175,39 @@ describe("hybrid on a real relay", () => {
 			upper: String((task.payload as { text: string }).text).toUpperCase(),
 		}));
 		await server.start({ pollIntervalMs: 200, advertise: true });
-		// The requester never publishes its card: the responder learns it uses
-		// hybrid only from the hybrid seal it receives.
+		// The requester never publishes its card: the responder learns its key
+		// only from the hybrid request.
 		const caller = await client(requester);
 		await caller.start({ pollIntervalMs: 200, advertise: false });
-		await expect(
-			caller.request(responder.publicKey, "echo.upper", { text: "x" }, { timeoutMs: 4_000 }),
-		).rejects.toThrow();
-		expect(sealsTo(responder).some(isHybrid)).toBe(true);
-		// Nothing classical went back: no result, no receipt.
-		expect(sealsTo(requester).filter((c) => !isHybrid(c))).toEqual([]);
+		const result = await caller.request(responder.publicKey, "echo.upper", { text: "x" }, {
+			timeoutMs: 20_000,
+		});
+		expect(result).toEqual({ upper: "X" });
+		// No card for the requester was ever on the relay.
+		expect(
+			relay
+				.events()
+				.some((e) => (e as unknown as NostrEvent).kind === 11337 && (e as unknown as NostrEvent).pubkey === requester.publicKey),
+		).toBe(false);
+		// Everything that went back, the result (kind 3838) and the receipt
+		// (kind 3839), is hybrid and opens under the requester's own ML-KEM key;
+		// nothing classical.
+		const back = sealsTo(requester);
+		expect(back.every(isHybrid)).toBe(true);
+		const kinds = await Promise.all(
+			wrapsTo(requester).map(async (wrap) => {
+				const outcome = await unwrapRumorDetailed({
+					signer: localSigner(requester.secretKey),
+					event: wrap,
+					mlKemSecretKeys: [requester.mlKem as Uint8Array],
+				});
+				return outcome.ok ? outcome.unwrapped.rumor.kind : -1;
+			}),
+		);
+		expect(kinds).toContain(3838);
+		expect(kinds).toContain(3839);
+		expect(kinds).not.toContain(-1);
+		expect(sealsTo(responder).every(isHybrid)).toBe(true);
 	}, 30_000);
 
 	it("a second process of the same profile refuses too: the record is in the profile (review M1)", async () => {

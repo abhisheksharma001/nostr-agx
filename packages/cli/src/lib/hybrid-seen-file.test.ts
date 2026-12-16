@@ -1,6 +1,10 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { HYBRID_SEEN_MAX_PEERS } from "@nostr-agx/nostr";
+import {
+	generateMlKemKeyPair,
+	HYBRID_SEEN_MAX_PEERS,
+	mlKemPublicKeyToBase64,
+} from "@nostr-agx/nostr";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sandbox } from "../test/helpers.js";
 import { fileHybridSeenStore } from "./hybrid-seen-file.js";
@@ -141,5 +145,55 @@ describe("fileHybridSeenStore, fix round 2", () => {
 		expect(store.record(B, 1)).toBe(true);
 		expect(onDisk().peers).toEqual({ [A]: 1, [B]: 1 });
 		expect(existsSync(lock)).toBe(false);
+	});
+});
+
+describe("fileHybridSeenStore, keys learned from messages (fix round 3, review N1)", () => {
+	const k1 = generateMlKemKeyPair().publicKey;
+	const k2 = generateMlKemKeyPair().publicKey;
+
+	it("keeps the newest key per peer in the file, for another process", () => {
+		const store = fileHybridSeenStore("default");
+		store.record(A, 2_000);
+		store.recordKey?.(A, k1, 2_000);
+		store.recordKey?.(A, k2, 1_000);
+		const other = fileHybridSeenStore("default");
+		expect(other.getKey?.(A)).toEqual({ key: k1, at: 2_000 });
+		expect(
+			(JSON.parse(readFileSync(hybridSeenPath("default"), "utf8")) as { keys: unknown }).keys,
+		).toEqual({ [A]: { ek: mlKemPublicKeyToBase64(k1), at: 2_000 } });
+		store.recordKey?.(A, k2, 3_000);
+		expect(other.getKey?.(A)).toEqual({ key: k2, at: 3_000 });
+	});
+
+	it("forgets the key with the peer, for a newer card", () => {
+		const store = fileHybridSeenStore("default");
+		store.record(A, 2_000);
+		store.recordKey?.(A, k1, 2_000);
+		store.forget(A, 2_001);
+		expect(store.getKey?.(A)).toBeUndefined();
+	});
+
+	it("keeps at most maxKeys keys, dropping the oldest", () => {
+		const store = fileHybridSeenStore("default", { maxKeys: 2 });
+		store.recordKey?.(A, k1, 1);
+		store.recordKey?.(B, k1, 3);
+		store.recordKey?.(C, k1, 2);
+		expect(store.getKey?.(A)).toBeUndefined();
+		expect(store.getKey?.(B)?.at).toBe(3);
+		expect(store.getKey?.(C)?.at).toBe(2);
+	});
+
+	it("refuses a file whose key fails the card key's checks", () => {
+		const bad = k1.slice();
+		bad[0] = 0xff;
+		bad[1] = 0x0f | (bad[1] & 0xf0);
+		mkdirSync(dirname(hybridSeenPath("default")), { recursive: true });
+		writeFileSync(
+			hybridSeenPath("default"),
+			JSON.stringify({ version: 1, peers: {}, keys: { [A]: { ek: mlKemPublicKeyToBase64(bad), at: 1 } } }),
+			{ mode: 0o600 },
+		);
+		expect(() => fileHybridSeenStore("default").getKey?.(A)).toThrow(/not a valid agx hybrid-seen file/);
 	});
 });
