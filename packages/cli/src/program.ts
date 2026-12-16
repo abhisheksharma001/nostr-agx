@@ -21,6 +21,9 @@ import {
 	identityDenyCommand,
 	identityExportCommand,
 	identityHybridKeyCommand,
+	identityHybridKeyListCommand,
+	identityHybridKeyRevokeCommand,
+	identityHybridKeyRotateCommand,
 	identityImportCommand,
 	identityNewCommand,
 	identityShowCommand,
@@ -76,7 +79,7 @@ import { threadCommand, threadsCommand } from "./commands/threads.js";
 import { uiCommand } from "./commands/ui.js";
 import { waitCommand } from "./commands/wait.js";
 import { whoamiCommand } from "./commands/whoami.js";
-import { AgxCliError, EXIT, HumanActionRequiredError } from "./lib/errors.js";
+import { AgxCliError, EXIT, HumanActionRequiredError, usageError } from "./lib/errors.js";
 import {
 	emitStdoutJson,
 	isJsonMode,
@@ -111,10 +114,11 @@ const UNKNOWN_NAME_WITH_HEX_KEY = /^error: unknown (?:command|option) '[\s\S]*[0
 
 /**
  * The "too many arguments" parser error, which quotes EVERY extra word typed. Only
- * `gateway` gets this match (see where it is set): it is the one command with its own
- * action and subcommands, so there a mistyped subcommand word is "too many arguments",
- * not "unknown command". Everywhere else this error may legitimately show a hex public
- * key (`agx send <pubkey> hello world`), which is the open question of issue #57.
+ * `gateway` and `identity hybrid-key` get this match (see where it is set): they are the
+ * commands with their own action and subcommands, so there a mistyped subcommand word is
+ * "too many arguments", not "unknown command". Everywhere else this error may legitimately
+ * show a hex public key (`agx send <pubkey> hello world`), which is the open question of
+ * issue #57.
  */
 const EXCESS_ARGUMENTS_WITH_HEX_KEY = /^error: too many arguments[\s\S]*[0-9a-f]{56,}/i;
 
@@ -307,13 +311,50 @@ export function buildProgram(): Command {
 		.description("generate a keypair and store it in the profile")
 		.option("--force", "replace an existing identity")
 		.action((options) => identityNewCommand(withGlobals(options)));
-	identity
+	const hybridKey = identity
 		.command("hybrid-key")
 		.description(
-			"make an ML-KEM-768 key: turns on hybrid post-quantum encryption (nip44+mlkem768)",
+			"make an ML-KEM-768 key: turns on hybrid post-quantum encryption (nip44+mlkem768); the subcommands manage it",
 		)
 		.option("--force", "replace an existing ML-KEM key")
 		.action((options) => identityHybridKeyCommand(withGlobals(options)));
+	// commander hands `hybrid-key` its --force wherever it stands on the line, so
+	// `hybrid-key list --force` would otherwise quietly drop it. --json and
+	// --profile are the root's and work on either side of a subcommand.
+	hybridKey.hook("preSubcommand", (thisCommand, subCommand) => {
+		if (thisCommand.opts().force) {
+			throw usageError(
+				`--force goes with \`agx identity hybrid-key\` on its own, not with \`${subCommand.name()}\`.`,
+			);
+		}
+	});
+	hybridKey
+		.command("list")
+		.description("list the current key and the retired ones by fingerprint (never the keys)")
+		.action((options) => identityHybridKeyListCommand(withGlobals(options)));
+	hybridKey
+		.command("rotate")
+		.description(
+			"make a new key and keep the old one for 31 days, to open messages already sealed to it (what --force does)",
+		)
+		.action((options) => identityHybridKeyRotateCommand(withGlobals(options)));
+	hybridKey
+		.command("revoke [fingerprint]")
+		.description(
+			"destroy a key now: one retired key by its fingerprint, or the current one with --current --yes (messages sealed to it can no longer be opened)",
+		)
+		.option(
+			"--current",
+			"destroy the current key and make a new one at once; the old one is not kept",
+		)
+		.option("--yes", "confirm --current: it cannot be undone")
+		.action((fingerprint, options) =>
+			identityHybridKeyRevokeCommand(fingerprint, withGlobals(options)),
+		);
+	// Like `gateway`: its own action AND subcommands, so a mistyped word is "too many
+	// arguments" and would quote a hex key typed there. Set only now, after the subcommands
+	// exist: configureOutput builds a NEW object, and commands created earlier keep the root's.
+	hybridKey.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) });
 	identity
 		.command("show")
 		.description("print this agent's npub")

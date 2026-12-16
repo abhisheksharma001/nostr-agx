@@ -3,6 +3,7 @@ import {
 	chmodSync,
 	closeSync,
 	fsyncSync,
+	linkSync,
 	mkdirSync,
 	openSync,
 	renameSync,
@@ -155,13 +156,14 @@ export function ensureDir(dir: string): void {
 	}
 }
 
-/** Atomic, private write. Used for every file under `~/.agx`. */
+/** Atomic, private write. Used for every file under `~/.agx`. Returns false
+ * only with `onlyIfAbsent`, when the file was already there and was left alone. */
 export function writePrivateJson(
 	path: string,
 	value: unknown,
 	options?: PrivateWriteOptions,
-): void {
-	writePrivateText(path, `${JSON.stringify(value, null, 2)}\n`, options);
+): boolean {
+	return writePrivateText(path, `${JSON.stringify(value, null, 2)}\n`, options);
 }
 
 export interface PrivateWriteOptions {
@@ -171,6 +173,14 @@ export interface PrivateWriteOptions {
 	 * with the machine, turns this off.
 	 */
 	sync?: boolean;
+	/**
+	 * Create the file only if no file is there: one that is already there is not
+	 * touched and the write returns false. A rename always replaces, so this
+	 * links the finished temp file to the name instead, which fails when the name
+	 * is taken. For a file that holds the only copy of a key, where "check, then
+	 * write" would let two runs overwrite each other.
+	 */
+	onlyIfAbsent?: boolean;
 }
 
 /**
@@ -179,12 +189,13 @@ export interface PrivateWriteOptions {
  * The temp name is unique per write, so two processes writing the same file
  * (two `agx login` runs finishing together) never share, and tear, one temp
  * file. A failed write removes its temp file rather than leaving it behind.
+ * Returns true when the file was written; false only with `onlyIfAbsent`.
  */
 export function writePrivateText(
 	path: string,
 	text: string,
-	{ sync = true }: PrivateWriteOptions = {},
-): void {
+	{ sync = true, onlyIfAbsent = false }: PrivateWriteOptions = {},
+): boolean {
 	ensureDir(dirname(path));
 	const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
@@ -199,7 +210,22 @@ export function writePrivateText(
 				closeSync(fd);
 			}
 		}
+		if (onlyIfAbsent) {
+			try {
+				linkSync(tmp, path);
+				return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+					return false;
+				}
+				throw error;
+			} finally {
+				// Linked or not, the temp name is no longer needed.
+				rmSync(tmp, { force: true });
+			}
+		}
 		renameSync(tmp, path);
+		return true;
 	} catch (error) {
 		rmSync(tmp, { force: true });
 		throw error;

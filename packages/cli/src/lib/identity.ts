@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import {
 	type AgxSigner,
@@ -71,11 +72,14 @@ export interface Identity {
  * seed input, so no code path can rebuild an ML-KEM key from caller bytes.
  * Never derived from the Nostr secret key.
  *
- * Replacing the key (`agx identity hybrid-key --force`) keeps the old one in
- * `retired`, newest first: at most {@link MLKEM_RETIRED_MAX}, each for
+ * Replacing the key (`agx identity hybrid-key rotate`, or `--force`) keeps the
+ * old one in `retired`, newest first: at most {@link MLKEM_RETIRED_MAX}, each for
  * {@link MLKEM_RETIRED_KEEP_SEC} after it was replaced. That is the longest a
  * gift wrap may live (`MAX_EXPIRATION_SEC`), so by then every wrap sealed to
  * it has expired. A retired key only opens; it is never advertised.
+ * `agx identity hybrid-key revoke` destroys a key sooner: one retired key by
+ * fingerprint, or the current key (a new one is made and the old one is not
+ * kept), at the price that what was sealed to it can no longer be opened.
  */
 const KEY_CHARS = 4 * Math.ceil(MLKEM768_SECRET_KEY_BYTES / 3);
 export const MLKEM_RETIRED_MAX = 3;
@@ -124,8 +128,22 @@ export function createMlKemKeyFile(replacing?: MlKemKeyFile): MlKemKeyFile {
 	};
 }
 
+/** A key file for `agx identity hybrid-key revoke --current`: a new current key,
+ * and the key it replaces destroyed, not kept as a retired key. The retired keys
+ * already in `file` stay as they are. */
+export function createMlKemKeyFileDestroying(file?: MlKemKeyFile): MlKemKeyFile {
+	const fresh = createMlKemKeyFile();
+	return file?.retired?.length ? { ...fresh, retired: file.retired } : fresh;
+}
+
 export function saveMlKemKey(profile: string, file: MlKemKeyFile): void {
 	writePrivateJson(mlKemKeyPath(profile), file);
+}
+
+/** Save a first key for the profile, but never over a file that is already
+ * there (see `onlyIfAbsent`). False when there was one: it was left as it was. */
+export function createMlKemKey(profile: string, file: MlKemKeyFile): boolean {
+	return writePrivateJson(mlKemKeyPath(profile), file, { onlyIfAbsent: true });
 }
 
 export function mlKemKeyExists(profile: string): boolean {
@@ -183,6 +201,78 @@ export function readMlKemKeyFile(
 		secretKey: decode(parsed.data.secretKey),
 		retired: liveRetired(parsed.data.retired).map((r) => decode(r.secretKey)),
 	};
+}
+
+/**
+ * A key's short name for `agx identity hybrid-key list` and `revoke`: the first
+ * 8 bytes (16 hex characters) of the SHA-256 of its public encapsulation key,
+ * the same hash `hybrid-key` prints in full. It names the public half only, so
+ * showing it never shows the secret key. The public half is read out of the
+ * decapsulation key (dk = dkPKE || ek || H(ek) || z, FIPS 203 §6.1) by
+ * `mlKemPublicKeyFromSecretKey`, which also runs the §7.3 hash check, so a key
+ * that fails it throws.
+ */
+export function mlKemFingerprint(secretKey: Uint8Array): string {
+	return createHash("sha256")
+		.update(mlKemPublicKeyFromSecretKey(secretKey))
+		.digest("hex")
+		.slice(0, 16);
+}
+
+/** The fingerprint of a key as it is stored (base64), or null when it does not
+ * pass the FIPS 203 check. */
+export function storedMlKemFingerprint(secretKey: string): string | null {
+	try {
+		return mlKemFingerprint(new Uint8Array(Buffer.from(secretKey, "base64")));
+	} catch {
+		return null;
+	}
+}
+
+export interface MlKemKeyListing {
+	current: { fingerprint: string; createdAt: string };
+	/** Newest first, as stored. Every retired key in the file: one past its
+	 * window is no longer used to open anything but is still on disk. */
+	retired: {
+		/** Null for a key past its window that does not pass the FIPS 203 check. */
+		fingerprint: string | null;
+		retiredAt: string;
+		expiresAt: string;
+		expired: boolean;
+	}[];
+}
+
+/** What `agx identity hybrid-key list` shows: undefined when hybrid is off (no
+ * key file). Errors as {@link readMlKemKeyFile} does. Nothing secret in it. */
+export function listMlKemKeys(profile: string, nowMs = Date.now()): MlKemKeyListing | undefined {
+	const read = readMlKemKeyFile(profile);
+	if (!read) {
+		return undefined;
+	}
+	return {
+		current: { fingerprint: mlKemFingerprint(read.secretKey), createdAt: read.file.createdAt },
+		retired: (read.file.retired ?? []).map((r) => {
+			const retiredMs = Date.parse(r.retiredAt);
+			return {
+				// Null only for an expired key: a live one was checked on read.
+				fingerprint: storedMlKemFingerprint(r.secretKey),
+				retiredAt: r.retiredAt,
+				expiresAt: new Date(retiredMs + MLKEM_RETIRED_KEEP_SEC * 1000).toISOString(),
+				expired: nowMs - retiredMs >= MLKEM_RETIRED_KEEP_SEC * 1000,
+			};
+		}),
+	};
+}
+
+/** The key file without the retired key with this fingerprint; its other keys
+ * exactly as they were. Undefined when no retired key has it. */
+export function withoutRetiredMlKemKey(file: MlKemKeyFile, fingerprint: string): MlKemKeyFile | undefined {
+	const kept = (file.retired ?? []).filter((r) => storedMlKemFingerprint(r.secretKey) !== fingerprint);
+	if (kept.length === (file.retired ?? []).length) {
+		return undefined;
+	}
+	const { retired: _dropped, ...rest } = file;
+	return kept.length > 0 ? { ...rest, retired: kept } : rest;
 }
 
 /** The profile's current ML-KEM-768 secret key, or undefined when hybrid is
