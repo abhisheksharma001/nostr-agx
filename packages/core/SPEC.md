@@ -100,6 +100,15 @@ its own, ordered from strongest to weakest.
   **every** relay it asked answered: a "none" from the relays that answered first may just mean the
   one holding the card was slow, and keeping it would send `nip44` to a first contact (or refuse a
   peer seen with hybrid) for the whole window after the card is back.
+- Where the card is asked. A sender asks its own relays. A sender with hybrid on whose own relays
+  have no card for the peer also asks the peer's own relays: those that the peer's NIP-65 relay list
+  (kind `10002`, signed by the peer) marks `write` or leaves unmarked, since NIP-65 says to read
+  events from a user on that user's write relays. Reference: at most 3 of them, in the order listed,
+  skipping any the sender already asked; only public `wss://` hosts, the same check as for any relay
+  a peer advertises; the list and the card are accepted only when signed by the peer. It is one more
+  round of the same lookup (each relay gets 8 s to connect and 8 s to answer, relays in parallel),
+  made only when the first found nothing, and its answer is cached like any other. A sender with
+  hybrid off asks its own relays only.
 - A scheme the sender lists but has no way to apply **MUST** fail the same way as no common scheme
   (it **MUST NOT** be replaced by a weaker one). In the reference implementation the scheme chosen is
   what builds the seal, and a scheme other than `nip44` and `nip44+mlkem768` is refused there, as is
@@ -129,7 +138,10 @@ Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` ex
 - A card that is unreadable in any other field was dropped whole, so it read as legacy even when it
   carried an `encryption` list. Addressed: the encryption fields are read on their own (below).
 - The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
-  card sits elsewhere reads as legacy. Still open.
+  card sits elsewhere reads as legacy. Addressed in part, for a sender with hybrid on: when its own
+  relays have no card, it also asks the peer's own write relays ("Where the card is asked", above).
+  A sender with hybrid off asks its own relays only, so for it a card that sits elsewhere still reads
+  as legacy.
 - Receipts (`3839`) were not covered and travelled as `nip44`. Addressed for an agent with hybrid on:
   its receipts are negotiated like messages. An agent with hybrid off still sends them as `nip44`.
 
@@ -217,8 +229,15 @@ Limits of this rule:
   bounded list as inbound sightings, 4,096 peers, oldest dropped); a saved key may be dropped when
   the store's key cap is reached (reference 1,000, oldest first), and a later reply then needs the
   card again. Dropping a key is never a downgrade: the sighting stays.
-- The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
-  card sits elsewhere reads as legacy.
+- A sender with hybrid on asks the peer's own relays for a card only when its own relays have none,
+  and only up to 3 of the peer's write relays (the first 3 it lists). So a card on a later relay is
+  not found, and a card on the sender's relays that is older, or lists no hybrid, hides a newer one
+  that sits only on the peer's relays. A party that controls every relay asked (the sender's, and the
+  peer's write relays), or that keeps the peer's relay list off the sender's relays so there is
+  nothing more to ask, can still hide the card: trust on first use still stands. A relay list that
+  could not be read is remembered as empty for the cache window (as for routing), so the peer's
+  relays are not asked for the card in that window. A sender with hybrid off asks its own relays
+  only.
 - Receipts (`3839`) from an agent with hybrid on are negotiated like messages (same scheme, same
   no-downgrade rule; a refused receipt is not published). An agent with hybrid off sends receipts as
   `nip44` and looks up no card for them, as before.

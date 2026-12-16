@@ -364,6 +364,7 @@ export async function fetchByAuthor(params: {
 	limit?: number;
 	signer?: AgxSigner;
 	ws?: WebSocketImpl;
+	wsForRelay?: RelayWebSocketSelector;
 }): Promise<Event[]> {
 	return (await fetchByAuthorWithStatus(params)).events;
 }
@@ -381,6 +382,9 @@ export async function fetchByAuthorWithStatus(params: {
 	limit?: number;
 	signer?: AgxSigner;
 	ws?: WebSocketImpl;
+	/** Picks the socket per relay, as for {@link publishToRelays}: a peer's own
+	 * relays are dialled on a pinned-DNS socket when a relay proxy is in use. */
+	wsForRelay?: RelayWebSocketSelector;
 }): Promise<FetchByAuthorResult> {
 	const byId = new Map<string, Event>();
 	let answered = 0;
@@ -416,6 +420,7 @@ export async function fetchByAuthorWithStatus(params: {
 				},
 				params.signer,
 				params.ws,
+				params.wsForRelay,
 			),
 		),
 	);
