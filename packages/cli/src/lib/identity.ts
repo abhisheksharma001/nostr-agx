@@ -208,8 +208,9 @@ export function readMlKemKeyFile(
  * 8 bytes (16 hex characters) of the SHA-256 of its public encapsulation key,
  * the same hash `hybrid-key` prints in full. It names the public half only, so
  * showing it never shows the secret key. The public half is read out of the
- * decapsulation key (FIPS 203 §7.3 layout) by `mlKemPublicKeyFromSecretKey`,
- * which also runs the §7.3 hash check, so a key that fails it throws.
+ * decapsulation key (dk = dkPKE || ek || H(ek) || z, FIPS 203 §6.1) by
+ * `mlKemPublicKeyFromSecretKey`, which also runs the §7.3 hash check, so a key
+ * that fails it throws.
  */
 export function mlKemFingerprint(secretKey: Uint8Array): string {
 	return createHash("sha256")

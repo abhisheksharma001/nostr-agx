@@ -114,10 +114,11 @@ const UNKNOWN_NAME_WITH_HEX_KEY = /^error: unknown (?:command|option) '[\s\S]*[0
 
 /**
  * The "too many arguments" parser error, which quotes EVERY extra word typed. Only
- * `gateway` gets this match (see where it is set): it is the one command with its own
- * action and subcommands, so there a mistyped subcommand word is "too many arguments",
- * not "unknown command". Everywhere else this error may legitimately show a hex public
- * key (`agx send <pubkey> hello world`), which is the open question of issue #57.
+ * `gateway` and `identity hybrid-key` get this match (see where it is set): they are the
+ * commands with their own action and subcommands, so there a mistyped subcommand word is
+ * "too many arguments", not "unknown command". Everywhere else this error may legitimately
+ * show a hex public key (`agx send <pubkey> hello world`), which is the open question of
+ * issue #57.
  */
 const EXCESS_ARGUMENTS_WITH_HEX_KEY = /^error: too many arguments[\s\S]*[0-9a-f]{56,}/i;
 
@@ -350,6 +351,10 @@ export function buildProgram(): Command {
 		.action((fingerprint, options) =>
 			identityHybridKeyRevokeCommand(fingerprint, withGlobals(options)),
 		);
+	// Like `gateway`: its own action AND subcommands, so a mistyped word is "too many
+	// arguments" and would quote a hex key typed there. Set only now, after the subcommands
+	// exist: configureOutput builds a NEW object, and commands created earlier keep the root's.
+	hybridKey.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) });
 	identity
 		.command("show")
 		.description("print this agent's npub")
