@@ -106,10 +106,7 @@ export function loadMlKemSecretKey(
 	if (!options?.allowInsecurePerms && isTooPermissive(path)) {
 		throw new AgxCliError(
 			`${path} is readable by other users and holds your ML-KEM secret key.`,
-			{
-				exitCode: EXIT.config,
-				remediation: `chmod 600 ${path}\n  (or run: agx doctor --fix-perms)`,
-			},
+			{ exitCode: EXIT.config, remediation: `chmod 600 ${path}` },
 		);
 	}
 	const invalid = () =>
