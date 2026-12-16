@@ -330,6 +330,17 @@ describe("hybrid input validation", () => {
 		);
 	});
 
+	it("rejects 32-byte secrets that are not valid secp256k1 scalars", () => {
+		expectInputError(
+			() => hybridEncapsulate({ ...enc, senderSecret: new Uint8Array(32) }),
+			"senderSecret",
+		);
+		expectInputError(
+			() => hybridDecapsulate({ ...dec, recipientSecret: new Uint8Array(32).fill(0xff) }),
+			"recipientSecret",
+		);
+	});
+
 	it("rejects pubkeys that are not 64 lowercase hex chars or not on the curve", () => {
 		expectInputError(
 			() => hybridEncapsulate({ ...enc, recipientPubkey: BOB.slice(2) }),
