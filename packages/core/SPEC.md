@@ -193,7 +193,16 @@ Limits of this rule:
   still holds that token; a lock older than 10 s (its holder died, or stalled that long) is taken
   over by renaming it aside and checking it is the one seen. A holder that stalls past 10 s can then
   overlap with the next writer, and one of the two writes may be lost (never torn: each write renames
-  a whole file); a lost sighting is saved again on the next card read or send.
+  a whole file). To catch that, the write of a sighting reads the file again after its rename, while
+  it still holds the lock, and checks that the sighting is there (the same or a newer time; a sighting
+  is never weakened). If another writer's file replaced it, the write merges with what is there now
+  and writes once more; if it is still missing after that one retry, the sighting is not saved (it is
+  logged and kept in memory), as when the lock times out. This catches an overwrite that lands before
+  that second read. It does not catch one that lands after it, and a writer cannot see the loss of an
+  entry it never read: a holder that wakes up after the next writer has finished overwrites that
+  writer's entry, and neither checks again. A sighting lost that way, and one that lands in the
+  window of the check itself (two writers can still race it), is saved again on the next card read or
+  send to that peer. Only the write of a sighting is checked, not a key or a forget.
 - An agent that answers any peer (for example `authorize: "accept-all"`) lets anyone fill the
   answered tier with requests from fresh keys; that pushes out older answered peers (back to
   first-contact protection), never card sightings. A denied request gets no answer and saves nothing;

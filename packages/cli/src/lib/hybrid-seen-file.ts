@@ -55,6 +55,10 @@ import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./
  * holds a random token: it is released only while it still holds ours, and a
  * lock older than {@link LOCK_STALE_MS} (left by a process that died) is taken
  * over by renaming it aside and checking it is the one seen (review m-g).
+ * A holder that stalls past that age can overlap with the next writer, whose
+ * file can replace ours; `record` therefore reads the file again after its
+ * rename, still under the lock, and writes once more if the sighting is gone
+ * (see `record`). Two writers can still race that read.
  *
  * Like the key file, a file other users can read is refused: it lists who this
  * agent talks to.
@@ -251,16 +255,30 @@ export function fileHybridSeenStore(
 				return false;
 			}
 			return withLock(lockPath, lockTimeoutMs, () => {
-				const { tiers, keys } = read();
-				const before = JSON.stringify(tiers);
 				const answered = opts?.answered === true;
-				if (!recordInTiers(tiers, peer, createdAt, answered, maxPeers, maxAnswered)) {
-					return false;
-				}
-				if (JSON.stringify(tiers) !== before) {
+				// A holder that stalled past LOCK_STALE_MS can overlap with the next
+				// writer, whose file can replace ours. So after the rename the file
+				// is read again, still under the lock, and the sighting must be
+				// there (the same or a newer time: a sighting is never weakened).
+				// If not, merge with what is there now and write once more.
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const { tiers, keys } = read();
+					const before = JSON.stringify(tiers);
+					if (!recordInTiers(tiers, peer, createdAt, answered, maxPeers, maxAnswered)) {
+						return false;
+					}
+					if (JSON.stringify(tiers) === before) {
+						return true;
+					}
 					write(tiers, keys);
+					const saved = sightingInTiers(tiers, peer);
+					// Nothing to check when this write itself dropped the peer
+					// (an answered tier at its cap).
+					if (saved === undefined || (sightingInTiers(read().tiers, peer) ?? -1) >= saved) {
+						return true;
+					}
 				}
-				return true;
+				throw new Error("the hybrid-seen file was overwritten by another agx process");
 			});
 		},
 		recordKey(peer, key, at) {
