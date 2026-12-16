@@ -1,4 +1,5 @@
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { HYBRID_SEEN_MAX_PEERS } from "@nostr-agx/nostr";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sandbox } from "../test/helpers.js";
@@ -83,6 +84,7 @@ describe("fileHybridSeenStore", () => {
 	});
 
 	it("refuses a file it cannot read, in words that do not quote it", () => {
+		mkdirSync(dirname(hybridSeenPath("default")), { recursive: true });
 		writeFileSync(hybridSeenPath("default"), "{not json SECRET-ISH", { mode: 0o600 });
 		const store = fileHybridSeenStore("default");
 		let message = "";
@@ -96,6 +98,7 @@ describe("fileHybridSeenStore", () => {
 	});
 
 	it("refuses a file with a bad entry", () => {
+		mkdirSync(dirname(hybridSeenPath("default")), { recursive: true });
 		writeFileSync(
 			hybridSeenPath("default"),
 			JSON.stringify({ version: 1, peers: { [A]: -5 } }),
