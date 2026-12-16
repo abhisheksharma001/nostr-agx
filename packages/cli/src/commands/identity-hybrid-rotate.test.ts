@@ -155,13 +155,16 @@ describe("agx identity hybrid-key rotate", () => {
 		expect(statSync(mlKemKeyPath("default")).mode & 0o777).toBe(0o600);
 	});
 
-	it("replaces a key file that is not readable, says it kept nothing, and keeps hybrid on", async () => {
+	// Was: "replaces a key file that is not readable ... exit 0". That lost the
+	// keys of a file that was only unreadable for a moment (senior review finding
+	// 1), so rotate now refuses; identity-hybrid-unreadable.test.ts has the cases.
+	it("refuses a key file that is not readable, and changes nothing", async () => {
 		writeFileSync(mlKemKeyPath("default"), JSON.stringify({ version: 1 }), { mode: 0o600 });
+		const before = keyFileBytes();
 		const run = await agx("identity", "hybrid-key", "rotate");
-		expect(run.code).toBe(0);
-		expect(run.stdout).toMatch(/could not be read/);
-		expect(loadIdentity("default").mlKemSecretKey?.length).toBe(2400);
-		expect(readKeyFile().retired ?? []).toEqual([]);
+		expect(run.code).toBe(3);
+		expect(run.stderr).toMatch(/revoke --current --yes/);
+		expect(keyFileBytes()).toBe(before);
 	});
 });
 
