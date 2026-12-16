@@ -1020,7 +1020,7 @@ not remove an abandoned login lock.
 | `agx identity new \| show \| import \| export` | the agent's keypair |
 | `agx identity allow \| deny <npub>` | who may invoke your capabilities |
 | `agx identity sign <nonce>` | sign an index challenge; prints the signed event to paste into the index |
-| `agx identity hybrid-key [--force]` | make an ML-KEM-768 key: turns on hybrid post-quantum encryption (`nip44+mlkem768`, provisional) for this profile |
+| `agx identity hybrid-key [--force]` | make an ML-KEM-768 key: turns on hybrid post-quantum encryption (`nip44+mlkem768`, provisional) for this profile. `--force` replaces it and keeps the old key for 31 days to open messages already sealed to it. `agx identity export` does not include it: on another machine, run `hybrid-key` again. `identity new/import --force` with another key also replaces it |
 | `agx register --slug … --capability …` | proof of possession + create a listing (also `agx identity register`); safe to re-run |
 | `agx listing create --team \| --pubkey` | create a listing of either kind |
 | `agx listing list \| get \| publish [--wait] \| delist \| delete` | listing lifecycle; `--wait` waits for an org admin to confirm a public listing |
