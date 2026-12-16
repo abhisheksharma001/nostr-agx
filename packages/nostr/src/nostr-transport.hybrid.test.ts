@@ -1085,5 +1085,6 @@ describe("fix round 3: the requester's ML-KEM key travels in its hybrid message 
 		// An agent with hybrid off sends no tag, so its limit is unchanged.
 		const classical = await setup({ hybrid: false });
 		expect(classical.transport.canCarry("a".repeat(25_872))).toBe(true);
-	});
+		// Signs and mines a 28 KB rumor: slow when the whole suite runs at once.
+	}, 30_000);
 });
