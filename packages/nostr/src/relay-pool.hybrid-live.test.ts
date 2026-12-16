@@ -71,7 +71,24 @@ describe("listenEvents and hybrid senders", () => {
 		deliver = [event];
 		const { onHybridOpened, callback } = await listen();
 		expect(callback).toHaveBeenCalledOnce();
-		expect(onHybridOpened).toHaveBeenCalledWith(PEER, nowSec);
+		expect(onHybridOpened).toHaveBeenCalledWith(PEER, nowSec, undefined);
+	});
+
+	it("reports the sender's ML-KEM key from its rumor (fix round 3, review N1)", async () => {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const peerKem = generateMlKemKeyPair();
+		const { event } = await signMessageEvent({
+			signer: localSigner(peerSecret),
+			recipientPubkey: ME,
+			text: "live pq with key",
+			nowSec,
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: kem.publicKey,
+			senderMlKemPublicKey: peerKem.publicKey,
+		});
+		deliver = [event];
+		const { onHybridOpened } = await listen();
+		expect(onHybridOpened).toHaveBeenCalledWith(PEER, nowSec, peerKem.publicKey);
 	});
 
 	it("reports nothing for a nip44 seal", async () => {

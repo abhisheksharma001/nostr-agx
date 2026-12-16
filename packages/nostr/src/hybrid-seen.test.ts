@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
 	createMemoryHybridSeenStore,
+	createRecentKeys,
 	createRecentSightings,
+	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 } from "./hybrid-seen";
 
@@ -88,5 +90,47 @@ describe("createRecentSightings (fix round 2)", () => {
 		expect(recent.get("b")).toBeUndefined();
 		expect(recent.get("a")).toBe(2);
 		expect(recent.get("c")).toBe(1);
+	});
+});
+
+describe("ML-KEM keys learned from messages (fix round 3, review N1)", () => {
+	const k1 = new Uint8Array([1]);
+	const k2 = new Uint8Array([2]);
+
+	it("the memory store keeps the newest key per peer, and forgets it for a newer card", () => {
+		const store = createMemoryHybridSeenStore();
+		store.recordKey?.("a", k1, 2_000);
+		store.recordKey?.("a", k2, 1_000);
+		expect(store.getKey?.("a")).toEqual({ key: k1, at: 2_000 });
+		store.recordKey?.("a", k2, 3_000);
+		expect(store.getKey?.("a")).toEqual({ key: k2, at: 3_000 });
+		store.forget("a", 3_000);
+		expect(store.getKey?.("a")).toEqual({ key: k2, at: 3_000 });
+		store.forget("a", 3_001);
+		expect(store.getKey?.("a")).toBeUndefined();
+	});
+
+	it("the memory store keeps at most HYBRID_SEEN_MAX_KEYS keys, dropping the oldest", () => {
+		expect(HYBRID_SEEN_MAX_KEYS).toBe(1_000);
+		const store = createMemoryHybridSeenStore({ maxKeys: 2 });
+		store.recordKey?.("a", k1, 1);
+		store.recordKey?.("b", k1, 3);
+		store.recordKey?.("c", k1, 2);
+		expect(store.getKey?.("a")).toBeUndefined();
+		expect(store.getKey?.("b")).toBeDefined();
+		expect(store.getKey?.("c")).toBeDefined();
+	});
+
+	it("the in-memory key list replaces only with a newer key and drops the least recent", () => {
+		const recent = createRecentKeys(2);
+		recent.record("a", k1, 2_000);
+		recent.record("a", k2, 1_000);
+		expect(recent.get("a")).toEqual({ key: k1, at: 2_000 });
+		recent.record("b", k1, 1);
+		recent.record("c", k1, 1);
+		expect(recent.get("a")).toBeUndefined();
+		recent.forget("b", 2);
+		expect(recent.get("b")).toBeUndefined();
+		expect(recent.get("c")).toEqual({ key: k1, at: 1 });
 	});
 });

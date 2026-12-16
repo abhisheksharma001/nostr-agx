@@ -1,3 +1,4 @@
+import { buildExchangePayload } from "@nostr-agx/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // NOS-31 part B at the transport: hybrid is opt-in (an ML-KEM key in the
@@ -53,8 +54,14 @@ import {
 } from "nostr-tools";
 import { HYBRID_ENCRYPTION } from "./encryption";
 import { signMessageEvent } from "./events";
-import { unwrapRumor } from "./giftwrap";
-import { generateMlKemKeyPair, HYBRID_SCHEME } from "./hybrid";
+import { createRumor, unwrapRumor, unwrapRumorDetailed, wrapRumor } from "./giftwrap";
+import {
+	generateMlKemKeyPair,
+	HYBRID_SCHEME,
+	MLKEM_KEY_TAG,
+	mlKemPublicKeyToBase64,
+} from "./hybrid";
+import { MESSAGE_KIND } from "./kinds";
 import {
 	createMemoryHybridSeenStore,
 	HYBRID_INBOUND_SEEN_MAX,
@@ -783,5 +790,286 @@ describe("fix round 2 (review N2, m-b, m-c, m-d)", () => {
 		expect(receipt.ok).toBe(false);
 		expect(publishToRelays).not.toHaveBeenCalled();
 		expect(warn.mock.calls.some((c) => /could not read/.test(c[0] as string))).toBe(true);
+	});
+});
+
+describe("fix round 3: the requester's ML-KEM key travels in its hybrid message (review N1)", () => {
+	const msgKem = generateMlKemKeyPair();
+	const now = () => Math.floor(Date.now() / 1000);
+
+	/** A hybrid message from `fromSecret` to `toSecret`, carrying `key` in the rumor. */
+	async function keyedFrom(
+		fromSecret: Uint8Array,
+		toSecret: Uint8Array,
+		key: Uint8Array | undefined,
+		createdAt = now(),
+	) {
+		const { event } = await signMessageEvent({
+			signer: localSigner(fromSecret),
+			recipientPubkey: getPublicKey(toSecret),
+			text: "request",
+			nowSec: createdAt,
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: ourKem.publicKey,
+			senderMlKemPublicKey: key,
+		});
+		return event;
+	}
+
+	/** Which of the peer's ML-KEM secret keys opens the last published wrap. */
+	async function openedWith(...candidates: Uint8Array[]): Promise<number> {
+		const wrap = publishToRelays.mock.calls.at(-1)?.[1] as Event;
+		for (const [i, key] of candidates.entries()) {
+			const outcome = await unwrapRumorDetailed({
+				signer: localSigner(peerSecret),
+				event: wrap,
+				mlKemSecretKeys: [key],
+			});
+			if (outcome.ok) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	async function lastRumorTags(): Promise<string[][]> {
+		const wrap = publishToRelays.mock.calls.at(-1)?.[1] as Event;
+		const outcome = await unwrapRumorDetailed({
+			signer: localSigner(peerSecret),
+			event: wrap,
+			mlKemSecretKeys: [peerKem.secretKey],
+		});
+		if (!outcome.ok) throw new Error("the peer could not open it");
+		return outcome.unwrapped.rumor.tags;
+	}
+
+	it("answers a hybrid requester that has no card, by hybrid, sealed to the key in its message", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, peerKem.publicKey)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		expect((await transport.poll({ since: 0 })).messages).toHaveLength(1);
+		view = null;
+		complete = true;
+		const res = await transport.publishMessage(PEER, { text: "result" });
+		expect(res.ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+		expect(await openedWith(peerKem.secretKey)).toBe(0);
+		const receipt = await transport.publishReceipt(PEER, {
+			refEventId: "a".repeat(64),
+			contextId: "c",
+			status: "delivered",
+		});
+		expect(receipt.ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+	});
+
+	it("puts its own key in every hybrid message and receipt, and none in a nip44 one", async () => {
+		view = legacyCard(1_000);
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "legacy" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		const wrap = publishToRelays.mock.calls.at(-1)?.[1] as Event;
+		const classical = await unwrapRumor({ signer: localSigner(peerSecret), event: wrap });
+		expect(classical?.rumor.tags.some((t) => t[0] === MLKEM_KEY_TAG)).toBe(false);
+
+		nextWindow();
+		view = hybridCard(2_000);
+		expect((await transport.publishMessage(PEER, { text: "hybrid" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+		const ours = [MLKEM_KEY_TAG, mlKemPublicKeyToBase64(ourKem.publicKey)];
+		expect((await lastRumorTags()).filter((t) => t[0] === MLKEM_KEY_TAG)).toEqual([ours]);
+		await transport.publishReceipt(PEER, { refEventId: "a".repeat(64), contextId: "c", status: "delivered" });
+		expect((await lastRumorTags()).filter((t) => t[0] === MLKEM_KEY_TAG)).toEqual([ours]);
+	});
+
+	it("keeps a stranger's key in memory only, when it never answers", async () => {
+		const secret = generateSecretKey();
+		const stranger = generateSecretKey();
+		const store = createMemoryHybridSeenStore();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(stranger, secret, msgKem.publicKey)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		await transport.poll({ since: 0 });
+		expect(store.getKey?.(getPublicKey(stranger))).toBeUndefined();
+		expect(store.get(getPublicKey(stranger))).toBeUndefined();
+	});
+
+	it("saves the key with the sighting when it answers, and a later process uses it", async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, peerKem.publicKey)],
+			complete: true,
+		});
+		const first = await setup({ hybrid: true, secret, seenStore: store });
+		await first.transport.poll({ since: 0 });
+		view = null;
+		complete = true;
+		expect((await first.transport.publishMessage(PEER, { text: "result" })).ok).toBe(true);
+		expect(store.getKey?.(PEER)?.key).toEqual(peerKem.publicKey);
+		__resetHybridSeenForTests();
+		nextWindow();
+		const second = await setup({ hybrid: true, secret, seenStore: store });
+		expect((await second.transport.publishMessage(PEER, { text: "again" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+		expect(await openedWith(peerKem.secretKey)).toBe(0);
+	});
+
+	it("uses the card's key when the card is newer than the message", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, msgKem.publicKey)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = hybridCard(now() + 60);
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(true);
+		expect(await openedWith(peerKem.secretKey, msgKem.secretKey)).toBe(0);
+	});
+
+	it("uses the message's key when the message is newer than the card", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, msgKem.publicKey)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = hybridCard(1_000);
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(true);
+		expect(await openedWith(peerKem.secretKey, msgKem.secretKey)).toBe(1);
+	});
+
+	it("uses the message's key over an older card that lists only nip44", async () => {
+		const secret = generateSecretKey();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, msgKem.publicKey)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = legacyCard(1_000);
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+	});
+
+	it("sends nip44 when a card newer than the message withdraws hybrid, and drops the key", async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore();
+		pollInbox.mockResolvedValue({
+			events: [await keyedFrom(peerSecret, secret, msgKem.publicKey)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		await transport.poll({ since: 0 });
+		view = legacyCard(now() + 60);
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		expect(store.getKey?.(PEER)).toBeUndefined();
+		nextWindow();
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "y" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+	});
+
+	it("replaces a key with one from a newer message, never with one from an older message", async () => {
+		const secret = generateSecretKey();
+		const t = now();
+		pollInbox.mockResolvedValueOnce({
+			events: [
+				await keyedFrom(peerSecret, secret, msgKem.publicKey, t - 100),
+				await keyedFrom(peerSecret, secret, peerKem.publicKey, t),
+			],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret });
+		await transport.poll({ since: 0 });
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(true);
+		expect(await openedWith(peerKem.secretKey, msgKem.secretKey)).toBe(0);
+		pollInbox.mockResolvedValueOnce({
+			events: [await keyedFrom(peerSecret, secret, msgKem.publicKey, t - 50)],
+			complete: true,
+		});
+		await transport.poll({ since: 0 });
+		expect((await transport.publishMessage(PEER, { text: "y" })).ok).toBe(true);
+		expect(await openedWith(peerKem.secretKey, msgKem.secretKey)).toBe(0);
+	});
+
+	it("delivers a message whose key tag is invalid, logs it, and learns nothing from it", async () => {
+		const secret = generateSecretKey();
+		const rumor = createRumor({
+			pubkey: PEER,
+			kind: MESSAGE_KIND,
+			tags: [
+				["p", getPublicKey(secret)],
+				["content-type", "text/plain"],
+				[MLKEM_KEY_TAG, "not a key"],
+			],
+			content: JSON.stringify(
+				buildExchangePayload({
+					text: "hello",
+					subject: null,
+					contextId: "c1",
+					messageId: "m1",
+					role: "user",
+				}),
+			),
+			nowSec: now(),
+		});
+		const wrap = await wrapRumor({
+			signer: localSigner(peerSecret),
+			rumor,
+			recipientPubkey: getPublicKey(secret),
+			nowSec: now(),
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: ourKem.publicKey,
+		});
+		pollInbox.mockResolvedValue({ events: [wrap], complete: true });
+		const warn = vi.fn();
+		const { transport } = await setup({ hybrid: true, secret, logger: { warn } });
+		const polled = await transport.poll({ since: 0 });
+		expect(polled.messages).toHaveLength(1);
+		expect(warn.mock.calls.some((c) => /invalid ML-KEM key/.test(c[0] as string))).toBe(true);
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(false);
+	});
+
+	it("learns the key from the live listener too", async () => {
+		const { transport } = await setup({ hybrid: true });
+		await transport.start();
+		const opts = listenEvents.mock.calls[0]?.[2] as {
+			onHybridOpened: (from: string, createdAt: number, key?: Uint8Array | null) => void;
+		};
+		opts.onHybridOpened(PEER, now(), peerKem.publicKey);
+		await transport.stop();
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(true);
+		expect(await openedWith(peerKem.secretKey)).toBe(0);
+	});
+
+	it("counts its key tag in the size check, before anything is signed", async () => {
+		view = legacyCard(1_000);
+		const hybrid = await setup({ hybrid: true });
+		expect(hybrid.transport.canCarry("a".repeat(25_872))).toBe(false);
+		expect(hybrid.transport.canCarry("a".repeat(25_871))).toBe(true);
+		const tooBig = await hybrid.transport.publishMessage(PEER, { text: "a".repeat(25_872) });
+		expect(tooBig.ok).toBe(false);
+		expect(tooBig.errors[0]).toMatch(/too large to be deliverable/);
+		expect(hybrid.calls.sign).toBe(0);
+		expect((await hybrid.transport.publishMessage(PEER, { text: "a".repeat(25_871) })).ok).toBe(true);
+		// An agent with hybrid off sends no tag, so its limit is unchanged.
+		const classical = await setup({ hybrid: false });
+		expect(classical.transport.canCarry("a".repeat(25_872))).toBe(true);
 	});
 });
