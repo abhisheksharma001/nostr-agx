@@ -3,6 +3,7 @@ import {
 	createMemoryHybridSeenStore,
 	createRecentKeys,
 	createRecentSightings,
+	HYBRID_SEEN_MAX_ANSWERED_PEERS,
 	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 } from "./hybrid-seen";
@@ -132,5 +133,46 @@ describe("ML-KEM keys learned from messages (fix round 3, review N1)", () => {
 		recent.forget("b", 2);
 		expect(recent.get("b")).toBeUndefined();
 		expect(recent.get("c")).toEqual({ key: k1, at: 1 });
+	});
+});
+
+describe("two tiers: answered peers may be dropped, card sightings never (final polish, review m-f)", () => {
+	it("drops the oldest answered peer when that tier is full, and still records the new one", () => {
+		expect(HYBRID_SEEN_MAX_ANSWERED_PEERS).toBe(10_000);
+		const store = createMemoryHybridSeenStore({ maxPeers: 2, maxAnsweredPeers: 2 });
+		expect(store.record("a", 1, { answered: true })).toBe(true);
+		expect(store.record("b", 2, { answered: true })).toBe(true);
+		expect(store.record("c", 3, { answered: true })).toBe(true);
+		expect(store.get("a")).toBeUndefined();
+		expect(store.get("b")).toBe(2);
+		expect(store.get("c")).toBe(3);
+	});
+
+	it("never drops a card sighting for an answered peer, and refuses a new one when full", () => {
+		const store = createMemoryHybridSeenStore({ maxPeers: 1, maxAnsweredPeers: 1 });
+		expect(store.record("card", 5)).toBe(true);
+		store.record("x", 1, { answered: true });
+		store.record("y", 2, { answered: true });
+		expect(store.get("card")).toBe(5);
+		expect(store.record("card2", 5)).toBe(false);
+	});
+
+	it("moves an answered peer to the kept tier once its card is seen", () => {
+		const store = createMemoryHybridSeenStore({ maxPeers: 5, maxAnsweredPeers: 1 });
+		store.record("p", 7, { answered: true });
+		store.record("p", 3);
+		store.record("q", 1, { answered: true });
+		expect(store.get("p")).toBe(7);
+		store.forget("p", 8);
+		expect(store.get("p")).toBeUndefined();
+	});
+
+	it("keeps an answered sighting of a peer already kept in the kept tier", () => {
+		const store = createMemoryHybridSeenStore({ maxPeers: 5, maxAnsweredPeers: 1 });
+		store.record("p", 3);
+		store.record("p", 9, { answered: true });
+		store.record("q", 1, { answered: true });
+		store.record("r", 1, { answered: true });
+		expect(store.get("p")).toBe(9);
 	});
 });

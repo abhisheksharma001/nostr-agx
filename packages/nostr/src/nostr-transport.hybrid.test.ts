@@ -1088,3 +1088,76 @@ describe("fix round 3: the requester's ML-KEM key travels in its hybrid message 
 		// Signs and mines a 28 KB rumor: slow when the whole suite runs at once.
 	}, 30_000);
 });
+
+describe("final polish: answering strangers cannot push out a card sighting (review m-f, probe F1b)", () => {
+	it("saves answered strangers in their own tier; a real peer's card sighting is still saved and kept", async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore({ maxPeers: 3, maxAnsweredPeers: 3 });
+		const strangers = [generateSecretKey(), generateSecretKey(), generateSecretKey(), generateSecretKey()];
+		const junk = [];
+		for (const s of strangers) {
+			const { event } = await signMessageEvent({
+				signer: localSigner(s),
+				recipientPubkey: getPublicKey(secret),
+				text: "pq",
+				nowSec: Math.floor(Date.now() / 1000),
+				encryption: HYBRID_ENCRYPTION,
+				recipientMlKemPublicKey: ourKem.publicKey,
+				senderMlKemPublicKey: generateMlKemKeyPair().publicKey,
+			});
+			junk.push(event);
+		}
+		pollInbox.mockResolvedValue({ events: junk, complete: true });
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		await transport.poll({ since: 0 });
+		for (const s of strangers) {
+			const r = await transport.publishReceipt(getPublicKey(s), {
+				refEventId: "a".repeat(64),
+				contextId: "c",
+				status: "delivered",
+			});
+			expect(r.ok).toBe(true);
+		}
+		// The answered tier holds the 3 newest; the first stranger was dropped.
+		expect(store.get(getPublicKey(strangers[0] as Uint8Array))).toBeUndefined();
+		expect(store.get(getPublicKey(strangers[3] as Uint8Array))).toBeDefined();
+		view = hybridCard(1_000);
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(store.get(PEER)).toBe(1_000);
+		// Next process: memory gone, the store kept PEER; its card is hidden.
+		__resetHybridSeenForTests();
+		nextWindow();
+		view = null;
+		complete = true;
+		const again = await setup({ hybrid: true, secret, seenStore: store });
+		expect((await again.transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
+	});
+
+	it("saves a card sighting in the kept tier, and an answered peer's in the droppable one", async () => {
+		const secret = generateSecretKey();
+		const record = vi.fn(() => true);
+		const store: HybridSeenStore = { get: () => undefined, record, forget: () => undefined };
+		const { event } = await signMessageEvent({
+			signer: localSigner(peerSecret),
+			recipientPubkey: getPublicKey(secret),
+			text: "pq",
+			nowSec: Math.floor(Date.now() / 1000),
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: ourKem.publicKey,
+			senderMlKemPublicKey: peerKem.publicKey,
+		});
+		pollInbox.mockResolvedValue({ events: [event], complete: true });
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		await transport.poll({ since: 0 });
+		view = null;
+		complete = true;
+		await transport.publishMessage(PEER, { text: "reply" });
+		expect(record).toHaveBeenCalledWith(PEER, expect.any(Number), { answered: true });
+		record.mockClear();
+		nextWindow();
+		const cardAt = Math.floor(Date.now() / 1000) + 60;
+		view = hybridCard(cardAt);
+		await transport.publishMessage(PEER, { text: "again" });
+		expect(record).toHaveBeenCalledWith(PEER, cardAt);
+	});
+});
