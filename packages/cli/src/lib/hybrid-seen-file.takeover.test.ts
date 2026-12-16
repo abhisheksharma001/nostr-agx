@@ -30,6 +30,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
+const { generateMlKemKeyPair } = await import("@nostr-agx/nostr");
 const { sandbox } = await import("../test/helpers.js");
 const { fileHybridSeenStore } = await import("./hybrid-seen-file.js");
 const { hybridSeenPath } = await import("./paths.js");
@@ -52,7 +53,10 @@ afterEach(() => {
 const dataPath = () => hybridSeenPath("default");
 const lockPath = () => `${dataPath()}.lock`;
 const onDisk = () =>
-	JSON.parse(readFileSync(dataPath(), "utf8")) as { peers: Record<string, number> };
+	JSON.parse(readFileSync(dataPath(), "utf8")) as {
+		peers: Record<string, number>;
+		keys?: Record<string, { ek: string; at: number }>;
+	};
 const leftovers = () =>
 	readdirSync(dirname(dataPath())).filter((f) => f.endsWith(".tmp") || f.endsWith(".lock"));
 
@@ -118,5 +122,76 @@ describe("fileHybridSeenStore: a lock taken over while the write was being made"
 		expect(onDisk().peers).toEqual({ [C]: 1_000, [B]: 3_000 });
 		expect(existsSync(lockPath())).toBe(false);
 		expect(leftovers()).toEqual([]);
+	});
+});
+
+// The same stall for the two other writers. A writer that wakes late renames a
+// whole stale file, and that file can be missing a NEWER sighting the writer
+// that took the lock over saved: a late `recordKey` or `forget` would wipe it,
+// and a wiped sighting is a downgrade risk, not only a lost key.
+describe("fileHybridSeenStore: recordKey and forget after a lock taken over", () => {
+	it("a stale recordKey does not erase the sighting the other writer saved", () => {
+		const store = fileHybridSeenStore("default");
+		expect(store.record(C, 1_000)).toBe(true);
+		hooks.fsyncs = 0;
+		otherWriterTakesOver({ version: 1, peers: { [C]: 1_000, [B]: 3_000 } });
+
+		store.recordKey?.(A, generateMlKemKeyPair().publicKey, 2_000);
+
+		const saved = onDisk();
+		expect(saved.peers).toEqual({ [C]: 1_000, [B]: 3_000 });
+		expect(saved.keys?.[A]?.at).toBe(2_000);
+		expect(hooks.fsyncs).toBe(2);
+		expect(leftovers()).toEqual([]);
+	});
+
+	it("a stale forget does not erase a sighting saved after the one it meant to drop", () => {
+		const store = fileHybridSeenStore("default");
+		expect(store.record(A, 1_000)).toBe(true);
+		hooks.fsyncs = 0;
+		// While this writer stalls, another takes over and saves a newer sighting of
+		// the same peer (and one of another peer).
+		otherWriterTakesOver({ version: 1, peers: { [A]: 5_000, [B]: 3_000 } });
+
+		store.forget(A, 2_000);
+
+		// The forget is applied again to what is there now: the newer sighting stays,
+		// so there is nothing left to write (one flush: the stale file, never renamed).
+		expect(onDisk().peers).toEqual({ [A]: 5_000, [B]: 3_000 });
+		expect(hooks.fsyncs).toBe(1);
+		expect(leftovers()).toEqual([]);
+	});
+
+	it("a forget that still applies is written under a fresh lock, next to what the other writer saved", () => {
+		const store = fileHybridSeenStore("default");
+		expect(store.record(A, 1_000)).toBe(true);
+		hooks.fsyncs = 0;
+		otherWriterTakesOver({ version: 1, peers: { [A]: 1_000, [B]: 3_000 } });
+
+		store.forget(A, 2_000);
+
+		expect(onDisk().peers).toEqual({ [B]: 3_000 });
+		expect(hooks.fsyncs).toBe(2);
+	});
+
+	it("recordKey and forget try once more at most, then throw like record", () => {
+		const store = fileHybridSeenStore("default");
+		expect(store.record(A, 1_000)).toBe(true);
+		const taken = { version: 1, peers: { [A]: 1_000, [B]: 3_000 } };
+
+		hooks.fsyncs = 0;
+		otherWriterTakesOver(taken, { times: 5 });
+		expect(() => store.recordKey?.(A, generateMlKemKeyPair().publicKey, 2_000)).toThrow(
+			/another agx process/,
+		);
+		expect(hooks.fsyncs).toBe(2);
+
+		hooks.fsyncs = 0;
+		otherWriterTakesOver(taken, { times: 5 });
+		expect(() => store.forget(A, 2_000)).toThrow(/another agx process/);
+		expect(hooks.fsyncs).toBe(2);
+
+		expect(onDisk().peers).toEqual({ [A]: 1_000, [B]: 3_000 });
+		expect(existsSync(lockPath())).toBe(false);
 	});
 });
