@@ -167,7 +167,7 @@ export function identityHybridKeyListCommand(options: IdentityOptions): void {
  */
 export function identityHybridKeyRotateCommand(options: IdentityOptions): void {
 	const profileName = resolveProfileName(options.profile);
-	const { read, unreadable } = readKeyToReplace(profileName, "rotate");
+	const { read } = readKeyToReplace(profileName, "rotate", "refuse");
 	saveMlKemKey(profileName, createMlKemKeyFile(read?.file));
 	// Read back through the loader, so what is reported is what will be used.
 	const secretKey = loadMlKemSecretKey(profileName) as Uint8Array;
@@ -192,9 +192,6 @@ export function identityHybridKeyRotateCommand(options: IdentityOptions): void {
 		info(
 			`The old key is kept for 31 days, to open messages already sealed to it. To destroy it sooner:\n    agx identity hybrid-key revoke ${kept.fingerprint}`,
 		);
-	}
-	if (unreadable) {
-		warn("The old key file could not be read, so no old key is kept.");
 	}
 	tellHowPeersGetTheNewKey();
 	json({
@@ -250,7 +247,12 @@ export function identityHybridKeyRevokeCommand(
 			"agx identity hybrid-key list",
 		);
 	}
-	const read = readMlKemKeyFile(profileName, { allowInsecurePerms: true });
+	let read: ReturnType<typeof readMlKemKeyFile>;
+	try {
+		read = readMlKemKeyFile(profileName, { allowInsecurePerms: true });
+	} catch {
+		throw brokenKeyFileError(profileName);
+	}
 	if (!read) {
 		throw hybridIsOffError(profileName, "revoke");
 	}
@@ -283,16 +285,22 @@ export function identityHybridKeyRevokeCommand(
 
 /** The key file that is about to be replaced. Throws when the profile has none
  * (hybrid is off: replacing a key never turns it on). A file that is there but
- * cannot be read comes back with `read` undefined and `unreadable` true: it is
- * replaced all the same, and nothing in it is kept. */
+ * cannot be read or does not check out comes back with `read` undefined and
+ * `unreadable` true when the caller says `whenBroken: "replace"` (only `revoke
+ * --current --yes`, whose point is to destroy it); otherwise it is refused, so a
+ * file that was only unreadable for a moment loses nothing. */
 function readKeyToReplace(
 	profileName: string,
 	verb: string,
+	whenBroken: "replace" | "refuse",
 ): { read: ReturnType<typeof readMlKemKeyFile>; unreadable: boolean } {
 	let read: ReturnType<typeof readMlKemKeyFile>;
 	try {
 		read = readMlKemKeyFile(profileName, { allowInsecurePerms: true });
 	} catch {
+		if (whenBroken === "refuse") {
+			throw brokenKeyFileError(profileName);
+		}
 		return { read: undefined, unreadable: true };
 	}
 	if (!read) {
@@ -301,10 +309,19 @@ function readKeyToReplace(
 	return { read, unreadable: false };
 }
 
+/** A key file that cannot be read or does not check out, for a command that
+ * must not replace it. Fixed words: nothing of the file is shown. */
+function brokenKeyFileError(profileName: string): AgxCliError {
+	return configError(
+		`${mlKemKeyPath(profileName)} is not a valid agx ML-KEM key file, or it cannot be read, so it was not changed.`,
+		"Its contents are not shown. To replace a broken key on purpose (the keys in it are lost):\n    agx identity hybrid-key revoke --current --yes",
+	);
+}
+
 /** `revoke --current --yes`. A key file that cannot be read is replaced too:
  * destroying the key is the point, and what it held cannot be recovered. */
 function revokeCurrentMlKemKey(profileName: string, options: IdentityOptions): void {
-	const { read, unreadable } = readKeyToReplace(profileName, "revoke");
+	const { read, unreadable } = readKeyToReplace(profileName, "revoke", "replace");
 	if (!options.yes) {
 		throw usageError(
 			"This destroys the current ML-KEM key now. Messages already sent to it, and messages from peers who have not yet seen the new key, will be unreadable.",
