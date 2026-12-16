@@ -86,14 +86,23 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 		throw alreadyHasKeyError(profileName);
 	}
 	let dropped: string[] = [];
+	let unreadable = false;
 	if (options.force) {
 		// The key it replaces stays as a retired key (see createMlKemKeyFile), so
 		// wraps already sealed to it still open until they expire. A file that does
-		// not check out is not kept: --force is how it is replaced on purpose.
-		dropped = changeMlKemKeyFile(profileName, "agx identity hybrid-key --force", (state) => ({
-			file: createMlKemKeyFile(state.read?.file),
-			result: state.read ? mlKemKeysDroppedBy(state.read) : [],
-		}));
+		// not check out is not kept, and it is said so: --force is how it is
+		// replaced on purpose.
+		({ dropped, unreadable } = changeMlKemKeyFile(
+			profileName,
+			"agx identity hybrid-key --force",
+			(state) => ({
+				file: createMlKemKeyFile(state.read?.file),
+				result: {
+					dropped: state.read ? mlKemKeysDroppedBy(state.read) : [],
+					unreadable: state.broken,
+				},
+			}),
+		));
 	} else if (!createMlKemKey(profileName, createMlKemKeyFile())) {
 		throw alreadyHasKeyError(profileName);
 	}
@@ -108,6 +117,11 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 	kv("public key sha256", publicKeySha256);
 	kv("file", mlKemKeyPath(profileName));
 	say("");
+	if (unreadable) {
+		warn(
+			"The old key file could not be read, so no old keys were kept. Messages sealed to them can no longer be opened.",
+		);
+	}
 	warnDropped(dropped);
 	info(
 		"Publish the card again (agx serve --advertise, or the gateway) so peers see the key.",
