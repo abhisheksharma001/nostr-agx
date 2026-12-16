@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	createMemoryHybridSeenStore,
+	createRecentSightings,
 	HYBRID_SEEN_MAX_PEERS,
 } from "./hybrid-seen";
 
@@ -63,5 +64,29 @@ describe("createMemoryHybridSeenStore", () => {
 		expect(store.record(A, -1)).toBe(false);
 		expect(store.record(A, 1.5)).toBe(false);
 		expect(store.get(A)).toBeUndefined();
+	});
+});
+
+describe("createRecentSightings (fix round 2)", () => {
+	it("never lowers a time, and forgets only for a newer card", () => {
+		const recent = createRecentSightings(2);
+		recent.record("a", 2_000);
+		recent.record("a", 1_000);
+		expect(recent.get("a")).toBe(2_000);
+		recent.forget("a", 2_000);
+		expect(recent.get("a")).toBe(2_000);
+		recent.forget("a", 2_001);
+		expect(recent.get("a")).toBeUndefined();
+	});
+
+	it("drops the least recently recorded peer when full", () => {
+		const recent = createRecentSightings(2);
+		recent.record("a", 1);
+		recent.record("b", 1);
+		recent.record("a", 2);
+		recent.record("c", 1);
+		expect(recent.get("b")).toBeUndefined();
+		expect(recent.get("a")).toBe(2);
+		expect(recent.get("c")).toBe(1);
 	});
 });
