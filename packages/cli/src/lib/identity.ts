@@ -128,6 +128,13 @@ export function createMlKemKeyFile(replacing?: MlKemKeyFile): MlKemKeyFile {
 	};
 }
 
+/** The fingerprints of the keys a new key file made from `replacing` does not
+ * keep: the oldest retired key, when {@link MLKEM_RETIRED_MAX} are already kept.
+ * A retired key past its window is not counted: nothing opens with it anyway. */
+export function mlKemKeysDroppedBy(replacing: DecodedMlKemKeyFile): string[] {
+	return [replacing.secretKey, ...replacing.retired].slice(MLKEM_RETIRED_MAX).map(mlKemFingerprint);
+}
+
 /** A key file for `agx identity hybrid-key revoke --current`: a new current key,
  * and the key it replaces destroyed, not kept as a retired key. The retired keys
  * already in `file` stay as they are. */

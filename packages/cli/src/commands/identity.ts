@@ -26,7 +26,9 @@ import {
 	identityExists,
 	listMlKemKeys,
 	loadMlKemSecretKey,
+	MLKEM_RETIRED_MAX,
 	mlKemFingerprint,
+	mlKemKeysDroppedBy,
 	mlKemKeyExists,
 	storedMlKemFingerprint,
 	withoutRetiredMlKemKey,
@@ -83,13 +85,14 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 	if (mlKemKeyExists(profileName) && !options.force) {
 		throw alreadyHasKeyError(profileName);
 	}
+	let dropped: string[] = [];
 	if (options.force) {
 		// The key it replaces stays as a retired key (see createMlKemKeyFile), so
 		// wraps already sealed to it still open until they expire. A file that does
 		// not check out is not kept: --force is how it is replaced on purpose.
-		changeMlKemKeyFile(profileName, "agx identity hybrid-key --force", (state) => ({
+		dropped = changeMlKemKeyFile(profileName, "agx identity hybrid-key --force", (state) => ({
 			file: createMlKemKeyFile(state.read?.file),
-			result: undefined,
+			result: state.read ? mlKemKeysDroppedBy(state.read) : [],
 		}));
 	} else if (!createMlKemKey(profileName, createMlKemKeyFile())) {
 		throw alreadyHasKeyError(profileName);
@@ -105,6 +108,7 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 	kv("public key sha256", publicKeySha256);
 	kv("file", mlKemKeyPath(profileName));
 	say("");
+	warnDropped(dropped);
 	info(
 		"Publish the card again (agx serve --advertise, or the gateway) so peers see the key.",
 	);
@@ -165,9 +169,9 @@ export function identityHybridKeyListCommand(options: IdentityOptions): void {
  */
 export function identityHybridKeyRotateCommand(options: IdentityOptions): void {
 	const profileName = resolveProfileName(options.profile);
-	changeMlKemKeyFile(profileName, "agx identity hybrid-key rotate", (state) => {
+	const dropped = changeMlKemKeyFile(profileName, "agx identity hybrid-key rotate", (state) => {
 		const read = requireReadableKeyFile(profileName, "rotate", state);
-		return { file: createMlKemKeyFile(read.file), result: undefined };
+		return { file: createMlKemKeyFile(read.file), result: mlKemKeysDroppedBy(read) };
 	});
 	// Read back through the loader, so what is reported is what will be used.
 	const secretKey = loadMlKemSecretKey(profileName) as Uint8Array;
@@ -188,6 +192,7 @@ export function identityHybridKeyRotateCommand(options: IdentityOptions): void {
 	}
 	kv("file", mlKemKeyPath(profileName));
 	say("");
+	warnDropped(dropped);
 	if (kept) {
 		info(
 			`The old key is kept for 31 days, to open messages already sealed to it. To destroy it sooner:\n    agx identity hybrid-key revoke ${kept.fingerprint}`,
@@ -350,6 +355,16 @@ function revokeCurrentMlKemKey(profileName: string, options: IdentityOptions): v
 		current: now,
 		retired: (file.retired ?? []).map((r) => storedMlKemFingerprint(r.secretKey)),
 	});
+}
+
+/** A new key file keeps at most MLKEM_RETIRED_MAX retired keys: say which key
+ * that left out, since messages sealed to it can no longer be opened. */
+function warnDropped(fingerprints: string[]): void {
+	for (const fingerprint of fingerprints) {
+		warn(
+			`The oldest kept key, ${fingerprint}, was dropped: only ${MLKEM_RETIRED_MAX} old keys are kept. Messages sealed to it can no longer be opened.`,
+		);
+	}
 }
 
 /** After the current key changed. When the card is published: `serve` does it
