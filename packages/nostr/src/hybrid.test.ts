@@ -408,6 +408,10 @@ describe("hybrid input validation", () => {
 		const payload = sealToBob();
 		const { ctB64, body } = parts(payload);
 		const flipLast = (s: string) => s.slice(0, -1) + (s.endsWith("A") ? "B" : "A");
+		const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		// Guard the non-canonical case below: it must decode to the same bytes.
+		const nonCanonical = `${ctB64.slice(0, -2)}${B64[B64.indexOf(ctB64[ctB64.length - 2]) + 1]}=`;
+		expect(bytesToHex(b64ToBytes(nonCanonical))).toBe(bytesToHex(b64ToBytes(ctB64)));
 		const malformed: unknown[] = [
 			7,
 			"",
@@ -418,7 +422,10 @@ describe("hybrid input validation", () => {
 			`${PREFIX}${ctB64}A:${body}`, // 1453 chars
 			`${PREFIX}${ctB64.slice(0, -2)}AA:${body}`, // no padding: decodes to 1089 bytes
 			`${PREFIX}${ctB64.slice(0, -3)}!A=:${body}`, // not base64
-			`${PREFIX}${ctB64.slice(0, -2)}${ctB64[ctB64.length - 2] === "B" ? "C" : "B"}=:${body}`, // non-canonical trailing bits
+			// Same 1088 bytes, non-canonical spelling: the char before "=" carries 4
+			// data bits and 2 bits that must be zero; set the lowest one.
+			`${PREFIX}${ctB64.slice(0, -2)}${B64[B64.indexOf(ctB64[ctB64.length - 2]) + 1]}=:${body}`,
+			`${PREFIX}${ctB64};${body}`, // wrong separator
 			`${PREFIX}${ctB64}:`, // empty NIP-44 part
 			`${PREFIX}${ctB64}:${flipLast(body)}`, // MAC failure
 		];
