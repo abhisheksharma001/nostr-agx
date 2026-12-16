@@ -21,6 +21,8 @@ let view: View = null;
 let holders = new Set<string>();
 /** Relays that do not answer: a lookup that includes one is not complete. */
 let silent = new Set<string>();
+/** Relays whose lookup fails outright: a lookup that includes one rejects. */
+let failing = new Set<string>();
 /** What the peer's NIP-65 list resolves to. */
 let peerList: { relays: string[]; outbox?: string[] };
 /** The addresses the SSRF check approved for each peer relay host. */
@@ -47,6 +49,9 @@ vi.mock("./discovery", async (importOriginal) => ({
 		options: (typeof cardLookups)[number]["options"],
 	) => {
 		cardLookups.push({ relays: [...relays], options });
+		if (relays.some((r) => failing.has(r))) {
+			throw new Error("lookup failed");
+		}
 		const found = relays.some((r) => holders.has(r));
 		return {
 			card: found ? { displayName: "peer", capabilities: [], nip05: null } : null,
@@ -110,6 +115,7 @@ beforeEach(() => {
 	view = hybridCard();
 	holders = new Set();
 	silent = new Set();
+	failing = new Set();
 	peerList = { relays: [PEER_OUT], outbox: [PEER_OUT] };
 	peerPins = new Map();
 	pollInbox.mockResolvedValue({ events: [], complete: true });
@@ -283,6 +289,54 @@ describe("the answer is remembered only when every relay asked answered", () => 
 
 		expect(asked()).toEqual([[OURS], [PEER_OUT], [OURS], [PEER_OUT]]);
 		expect(sentHybrid()).toBe(true);
+	});
+});
+
+describe("the answer is not remembered when a lookup was incomplete or failed", () => {
+	it("asks again when the sender's own relays did not all answer, whatever the peer's relays said", async () => {
+		silent = new Set([OURS]);
+		const transport = await setup();
+		await transport.publishMessage(PEER, { text: "one" });
+		silent = new Set();
+		holders = new Set([OURS]);
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(asked()).toEqual([[OURS], [PEER_OUT], [OURS]]);
+		expect(sentHybrid()).toBe(true);
+	});
+
+	it("asks again when the lookup on the peer's relays failed, and sends nip44 meanwhile", async () => {
+		failing = new Set([PEER_OUT]);
+		const transport = await setup();
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		failing = new Set();
+		holders = new Set([PEER_OUT]);
+		await transport.publishMessage(PEER, { text: "two" });
+
+		expect(asked()).toEqual([[OURS], [PEER_OUT], [OURS], [PEER_OUT]]);
+		expect(sentHybrid()).toBe(true);
+	});
+});
+
+describe("where the peer's relays are not asked", () => {
+	it("never for the sender's own card", async () => {
+		const transport = await setup();
+
+		await transport.resolvePeer(transport.whoami());
+
+		expect(asked()).toEqual([[OURS]]);
+	});
+
+	it("when the lookup on the sender's relays failed outright", async () => {
+		failing = new Set([OURS]);
+		const transport = await setup();
+
+		const res = await transport.publishMessage(PEER, { text: "hi" });
+
+		expect(res.ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		expect(asked()).toEqual([[OURS]]);
 	});
 });
 
