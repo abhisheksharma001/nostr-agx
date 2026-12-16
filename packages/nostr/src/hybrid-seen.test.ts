@@ -176,3 +176,20 @@ describe("two tiers: answered peers may be dropped, card sightings never (final 
 		expect(store.get("p")).toBe(9);
 	});
 });
+
+describe("two tiers, gap tests from the final-polish break run", () => {
+	it("frees the answered slot of a peer that moved to the kept tier (break F5)", () => {
+		const store = createMemoryHybridSeenStore({ maxPeers: 5, maxAnsweredPeers: 1 });
+		store.record("p", 7, { answered: true });
+		store.record("p", 3);
+		store.record("q", 1, { answered: true });
+		expect(store.get("q")).toBe(1);
+	});
+
+	it("keeps the larger time of an answered peer (break T1b)", () => {
+		const store = createMemoryHybridSeenStore();
+		store.record("a", 5, { answered: true });
+		store.record("a", 3, { answered: true });
+		expect(store.get("a")).toBe(5);
+	});
+});
