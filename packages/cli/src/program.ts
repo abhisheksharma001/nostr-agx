@@ -21,6 +21,7 @@ import {
 	identityDenyCommand,
 	identityExportCommand,
 	identityHybridKeyCommand,
+	identityHybridKeyListCommand,
 	identityImportCommand,
 	identityNewCommand,
 	identityShowCommand,
@@ -76,7 +77,7 @@ import { threadCommand, threadsCommand } from "./commands/threads.js";
 import { uiCommand } from "./commands/ui.js";
 import { waitCommand } from "./commands/wait.js";
 import { whoamiCommand } from "./commands/whoami.js";
-import { AgxCliError, EXIT, HumanActionRequiredError } from "./lib/errors.js";
+import { AgxCliError, EXIT, HumanActionRequiredError, usageError } from "./lib/errors.js";
 import {
 	emitStdoutJson,
 	isJsonMode,
@@ -307,13 +308,27 @@ export function buildProgram(): Command {
 		.description("generate a keypair and store it in the profile")
 		.option("--force", "replace an existing identity")
 		.action((options) => identityNewCommand(withGlobals(options)));
-	identity
+	const hybridKey = identity
 		.command("hybrid-key")
 		.description(
-			"make an ML-KEM-768 key: turns on hybrid post-quantum encryption (nip44+mlkem768)",
+			"make an ML-KEM-768 key: turns on hybrid post-quantum encryption (nip44+mlkem768); the subcommands manage it",
 		)
 		.option("--force", "replace an existing ML-KEM key")
 		.action((options) => identityHybridKeyCommand(withGlobals(options)));
+	// commander hands `hybrid-key` its --force wherever it stands on the line, so
+	// `hybrid-key list --force` would otherwise quietly drop it. --json and
+	// --profile are the root's and work on either side of a subcommand.
+	hybridKey.hook("preSubcommand", (thisCommand, subCommand) => {
+		if (thisCommand.opts().force) {
+			throw usageError(
+				`--force goes with \`agx identity hybrid-key\` on its own, not with \`${subCommand.name()}\`.`,
+			);
+		}
+	});
+	hybridKey
+		.command("list")
+		.description("list the current key and the retired ones by fingerprint (never the keys)")
+		.action((options) => identityHybridKeyListCommand(withGlobals(options)));
 	identity
 		.command("show")
 		.description("print this agent's npub")

@@ -21,6 +21,7 @@ import {
 	readMlKemKeyFile,
 	replaceMlKemKeyForNewIdentity,
 	identityExists,
+	listMlKemKeys,
 	loadMlKemSecretKey,
 	mlKemKeyExists,
 	saveMlKemKey,
@@ -31,7 +32,7 @@ import {
 	saveIdentity,
 	toNsec,
 } from "../lib/identity.js";
-import { heading, info, json, kv, ok, say, warn } from "../lib/output.js";
+import { heading, info, json, kv, ok, say, table, warn } from "../lib/output.js";
 import { identityPath, mlKemKeyPath } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
@@ -108,6 +109,43 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 		scheme: HYBRID_ENCRYPTION,
 		publicKeySha256,
 		file: mlKemKeyPath(profileName),
+	});
+}
+
+/** `agx identity hybrid-key list`: the current key and the retired ones, by
+ * fingerprint (see `mlKemFingerprint`), never the keys themselves. */
+export function identityHybridKeyListCommand(options: IdentityOptions): void {
+	const profileName = resolveProfileName(options.profile);
+	const listing = listMlKemKeys(profileName);
+	if (!listing) {
+		info(
+			`Hybrid is off for profile "${profileName}": it has no ML-KEM key. To turn it on:\n    agx identity hybrid-key`,
+		);
+		json({ enabled: false });
+		return;
+	}
+	heading("hybrid keys");
+	kv("profile", profileName);
+	kv("scheme", HYBRID_ENCRYPTION);
+	kv("file", mlKemKeyPath(profileName));
+	say("");
+	table(
+		[
+			["current", listing.current.fingerprint, listing.current.createdAt, "—"],
+			...listing.retired.map((r) => [
+				"retired",
+				r.fingerprint ?? "(unreadable)",
+				r.retiredAt,
+				r.expired ? `${r.expiresAt} (expired, no longer used)` : r.expiresAt,
+			]),
+		],
+		["key", "fingerprint", "created / retired", "expires"],
+	);
+	json({
+		enabled: true,
+		scheme: HYBRID_ENCRYPTION,
+		file: mlKemKeyPath(profileName),
+		...listing,
 	});
 }
 
