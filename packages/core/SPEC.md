@@ -357,7 +357,10 @@ Limits.
   sealed to it has expired (reference CLI: up to 3 replaced keys, each for 31 days). An owner **MAY**
   destroy a kept key, or the current key, sooner, and then accepts that what was sealed to it can no
   longer be opened (reference CLI: `agx identity hybrid-key list` names each key by a fingerprint, the
-  first 8 bytes of SHA-256 of its public key, and `revoke` destroys one). A new Nostr
+  first 8 bytes of SHA-256 of its public key, and `revoke` destroys one; it will not replace a key
+  file it cannot read, except by `revoke --current --yes`, and just before it writes the file it
+  checks that no other run changed it, and starts over once if one did; there is no lock, so a
+  change made in the narrow window between that check and the rename can still be lost). A new Nostr
   identity **MUST NOT** advertise the ML-KEM key of an earlier one: the shared key would link them.
 - The wrap's outer layer stays classical, so a future break of secp256k1 shows the sender's identity
   (the seal's signer) and timing, not the content.
