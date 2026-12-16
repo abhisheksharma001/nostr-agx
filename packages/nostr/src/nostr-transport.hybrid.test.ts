@@ -744,6 +744,22 @@ describe("fix round 2 (review N2, m-b, m-c, m-d)", () => {
 		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
 	});
 
+	it("forgets an inbound sighting everywhere once a newer card withdraws hybrid", async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore();
+		pollInbox.mockResolvedValue({ events: [await hybridFrom(peerSecret, secret)], complete: true });
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		await transport.poll({ since: 0 });
+		view = legacyCard(Math.floor(Date.now() / 1000) + 60);
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(store.get(PEER)).toBeUndefined();
+		nextWindow();
+		view = null;
+		complete = true;
+		// Nothing of the sighting is left: a hidden card is a first contact again.
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(true);
+	});
+
 	it("turns a store it cannot read into a refusal in fixed words, for messages and receipts (review m-d, F4)", async () => {
 		const warn = vi.fn();
 		const unreadable: HybridSeenStore = {
