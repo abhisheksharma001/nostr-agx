@@ -98,6 +98,11 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 	info(
 		"Publish the card again (agx serve --advertise, or the gateway) so peers see the key.",
 	);
+	// Review N1 (owner decision pending): a hybrid peer replies only by hybrid,
+	// which needs this key in our published card.
+	console.error(
+		`agx: warning: until this profile publishes its Agent Card with the key, peers using ${HYBRID_ENCRYPTION} may refuse to reply to it.`,
+	);
 	json({
 		scheme: HYBRID_ENCRYPTION,
 		publicKeySha256,

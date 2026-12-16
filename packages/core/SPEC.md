@@ -127,10 +127,12 @@ hybrid only by signing a newer card. A sighting is either:
 
 - a signed card of the peer listing `nip44+mlkem768` with a well-formed key (1,184 bytes from
   canonical base64; FIPS 203's §7.2 check runs later, when a seal is made), at the card's
-  `created_at`; or
+  `created_at`, as signed (not limited to the receiver's clock: a card dated ahead only protects the
+  peer that signed it); or
 - a `nip44+mlkem768` seal from the peer that this agent opened (signature verified, every rumor check
-  passed), at the rumor's `created_at`, or now if that is later. So the reply or result to a peer
-  that just sent hybrid is never classical, whether or not its card can be found.
+  passed), at the rumor's `created_at` or now, whichever is earlier (the rumor's time is used unless
+  it is later than now). So the reply or result to a peer that just sent hybrid is never classical,
+  whether or not its card can be found.
 
 The newest sighting is kept (a relay that later serves an older card cannot lower it). A missing
 card, a lookup no relay answered, the same card, or an older card (a rollback a relay can serve) is
@@ -140,9 +142,19 @@ that hides the card turns the post-quantum layer off.
 
 The record of sightings **SHOULD** outlive the process. Reference: `HybridSeenStore`
 (`NostrTransport`'s `mlKem.seenStore`; default in memory per identity); the CLI keeps it in
-`profiles/<name>/hybrid-seen.json`, merged with what is on disk on every write. A store is capped
-(reference 10,000 peers); a full store refuses new peers and **MUST NOT** evict one, since forgetting
-a peer is a downgrade; past the cap, a new peer has first-contact protection only.
+`profiles/<name>/hybrid-seen.json` (0600; refused when other users can read it), merged with what is
+on disk on every write under a lock file. A store is capped (reference 10,000 peers); a full store
+refuses new peers and **MUST NOT** evict one, since forgetting a peer is a downgrade; past the cap, a
+new peer has first-contact protection only.
+
+What is saved. Anyone can send a hybrid seal from a fresh key, so inbound sightings are not saved
+as they arrive, or strangers could fill the store. The store holds card sightings, and an inbound
+sighting once the agent sends (or replies) to that peer. Other inbound sightings are kept in memory
+only, in a bounded list that drops the oldest (reference 4,096 peers); they protect replies made in
+the same process. Every saved sighting is also kept in memory, so a store that is full or fails to
+save still protects the process that saw it. A store that cannot be read is a refusal
+(`no_common_encryption`, reference `AgxEncryptionRecordUnavailableError`, in fixed words), never a
+send.
 
 The encryption fields of a card (`encryption` and `encryptionKeys`) are read on their own, with their
 own bounds, apart from the rest of the card (reference: `parsePeerEncryption`). A card that is
@@ -156,8 +168,19 @@ Limits of this rule:
   card from a sender's relays from the start, and before the peer ever sends hybrid, can hold that
   sender to `nip44` (trust on first use).
 - A library host that supplies no persistent store keeps sightings in memory, for the life of the
-  process. Two processes writing the CLI's file at the same instant can lose one NEW peer (each write
-  is read back and redone, which narrows this); it is seen again on its next card or hybrid message.
+  process. A CLI write that cannot take the lock within its timeout is not saved (it is logged and
+  kept in memory); it is saved again on the next card read or send to that peer.
+- The cap can still be filled by peers the agent sends to: an agent that answers any peer (for
+  example `authorize: "accept-all"`) lets anyone fill it with requests from fresh keys, since each
+  answer (result or receipt) saves the peer. A denied request gets no answer and saves nothing;
+  inbound seals alone save nothing. Past the cap, new peers have first-contact protection only.
+- An inbound sighting of a peer this agent has not sent to does not outlive the process, and the
+  in-memory list drops the oldest when strangers flood it; such a peer, if its card is then hidden,
+  has first-contact protection only.
+- No reply for a hybrid requester without a card (review N1, open owner decision). A responder with
+  hybrid on that opened a hybrid request refuses to answer with `nip44`, and seals hybrid only to a
+  key from the requester's card. A requester that never published its card with the key therefore
+  gets no result and no receipt, only a timeout. `agx identity hybrid-key` warns about this.
 - The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
   card sits elsewhere reads as legacy.
 - Receipts (`3839`) from an agent with hybrid on are negotiated like messages (same scheme, same

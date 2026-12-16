@@ -1,12 +1,21 @@
-import { existsSync, readFileSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	statSync,
+	unlinkSync,
+	writeSync,
+} from "node:fs";
+import { dirname } from "node:path";
 import {
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
 	isSightingTime,
 } from "@nostr-agx/nostr";
 import { z } from "zod";
-import { configError } from "./errors.js";
-import { hybridSeenPath, writePrivateJson } from "./paths.js";
+import { AgxCliError, configError, EXIT } from "./errors.js";
+import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./paths.js";
 
 /**
  * The no-downgrade record for `nip44+mlkem768` (see `HybridSeenStore` in
@@ -16,13 +25,16 @@ import { hybridSeenPath, writePrivateJson } from "./paths.js";
  * File: `{ "version": 1, "peers": { "<hex pubkey>": <unix seconds> } }`,
  * written like the other private files (0600, 0700 folder, atomic rename).
  *
- * Every read goes to the file, and every write first reads it again and
- * merges, keeping the larger time per peer, so a second process writing at
- * the same time cannot lower a time it read. Two writes that interleave
- * between one's read and the other's rename can still lose the NEW peer of
- * one of them; a write is therefore read back and redone (up to three times)
- * when its own entry is missing. A peer lost that way is seen again on its
- * next card read or hybrid message.
+ * Every read goes to the file. Every write holds a lock file
+ * (`hybrid-seen.json.lock`, made with O_EXCL) while it reads the file again,
+ * merges (keeping the larger time per peer) and writes it, so two processes
+ * cannot lose each other's entries, and `forget` cannot drop a peer another
+ * process just recorded. A process waits for a held lock up to a timeout, then
+ * fails (the transport logs it and keeps the sighting in memory). A lock older
+ * than {@link LOCK_STALE_MS} was left by a process that died, and is taken over.
+ *
+ * Like the key file, a file other users can read is refused: it lists who this
+ * agent talks to.
  *
  * Capped at {@link HYBRID_SEEN_MAX_PEERS}: past it, NEW peers are refused
  * (`record` returns false and the transport warns) and none is evicted, since
@@ -37,18 +49,80 @@ const fileSchema = z.object({
 	),
 });
 
-const WRITE_ATTEMPTS = 3;
+/** A lock file older than this was left by a process that died. A write
+ * under the lock takes milliseconds. */
+const LOCK_STALE_MS = 10_000;
+const LOCK_TIMEOUT_MS = 2_000;
+const LOCK_POLL_MS = 10;
+
+function sleepSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Run `fn` holding `lockPath` (O_EXCL create; removed after). */
+function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
+	ensureDir(dirname(lockPath));
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		let fd: number | undefined;
+		try {
+			fd = openSync(lockPath, "wx", 0o600);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+				throw err;
+			}
+		}
+		if (fd !== undefined) {
+			try {
+				writeSync(fd, String(process.pid));
+			} finally {
+				closeSync(fd);
+			}
+			try {
+				return fn();
+			} finally {
+				unlinkSync(lockPath);
+			}
+		}
+		let age: number | undefined;
+		try {
+			age = Date.now() - statSync(lockPath).mtimeMs;
+		} catch {
+			continue; // released in the meantime
+		}
+		if (age > LOCK_STALE_MS) {
+			try {
+				unlinkSync(lockPath);
+			} catch {
+				// another process took it over first
+			}
+			continue;
+		}
+		if (Date.now() >= deadline) {
+			throw new Error("the hybrid-seen file is locked by another agx process");
+		}
+		sleepSync(LOCK_POLL_MS);
+	}
+}
 
 export function fileHybridSeenStore(
 	profile: string,
-	options?: { maxPeers?: number },
-): HybridSeenStore {
+	options?: { maxPeers?: number; lockTimeoutMs?: number },
+): HybridSeenStore & { check(): void } {
 	const path = hybridSeenPath(profile);
+	const lockPath = `${path}.lock`;
 	const maxPeers = options?.maxPeers ?? HYBRID_SEEN_MAX_PEERS;
+	const lockTimeoutMs = options?.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
 
 	const read = (): Record<string, number> => {
 		if (!existsSync(path)) {
 			return {};
+		}
+		if (isTooPermissive(path)) {
+			throw new AgxCliError(
+				`${path} is readable by other users and lists the peers this agent talks to.`,
+				{ exitCode: EXIT.config, remediation: `chmod 600 ${path}\n  (or run: agx doctor --fix-perms)` },
+			);
 		}
 		const invalid = () =>
 			configError(
@@ -73,34 +147,36 @@ export function fileHybridSeenStore(
 	};
 
 	return {
+		/** Throws when the file exists and cannot be used. */
+		check: () => {
+			read();
+		},
 		get: (peer) => read()[peer],
 		record(peer, createdAt) {
 			if (!isSightingTime(createdAt)) {
 				return false;
 			}
-			for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
+			return withLock(lockPath, lockTimeoutMs, () => {
 				const peers = read();
 				const current = peers[peer];
 				if (current === undefined && Object.keys(peers).length >= maxPeers) {
 					return false;
 				}
-				if (current !== undefined && current >= createdAt) {
-					return true;
+				if (current === undefined || current < createdAt) {
+					write({ ...peers, [peer]: createdAt });
 				}
-				write({ ...peers, [peer]: createdAt });
-				if ((read()[peer] ?? -1) >= createdAt) {
-					return true;
-				}
-			}
-			throw new Error("the hybrid-seen file kept changing under this write");
+				return true;
+			});
 		},
 		forget(peer, newerThan) {
-			const peers = read();
-			const current = peers[peer];
-			if (current !== undefined && newerThan > current) {
-				const { [peer]: _dropped, ...rest } = peers;
-				write(rest);
-			}
+			withLock(lockPath, lockTimeoutMs, () => {
+				const peers = read();
+				const current = peers[peer];
+				if (current !== undefined && newerThan > current) {
+					const { [peer]: _dropped, ...rest } = peers;
+					write(rest);
+				}
+			});
 		},
 	};
 }
