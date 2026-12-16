@@ -43,7 +43,7 @@ describe("agx identity hybrid-key", () => {
 	});
 
 	it("makes a key that loads with the identity, kept private", async () => {
-		const run = await agx("identity", "hybrid-key");
+		const run = await agx("identity", "hybrid-key", "--json");
 		expect(run.code).toBe(0);
 		const path = mlKemKeyPath("default");
 		expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -64,6 +64,8 @@ describe("agx identity hybrid-key", () => {
 		const run = await agx("identity", "hybrid-key");
 		const secret = storedSecretBase64();
 		expect(leaks(run.stdout + run.stderr, secret)).toBe(false);
+		const asJson = await agx("identity", "hybrid-key", "--force", "--json");
+		expect(leaks(asJson.stdout + asJson.stderr, storedSecretBase64())).toBe(false);
 	});
 
 	it("will not replace a key without --force, because old messages need it", async () => {
