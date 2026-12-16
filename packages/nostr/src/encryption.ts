@@ -118,6 +118,21 @@ export class AgxEncryptionDowngradeError extends AgxNoCommonEncryptionError {
 }
 
 /**
+ * This sender could not read its record of which peers use
+ * {@link HYBRID_ENCRYPTION} (the sighting store failed), so it cannot tell
+ * whether `nip44` would be a downgrade. Nothing was sent. A kind of
+ * {@link AgxNoCommonEncryptionError} (code `no_common_encryption`). Fixed text:
+ * the store's own error is logged, never returned.
+ */
+export class AgxEncryptionRecordUnavailableError extends AgxNoCommonEncryptionError {
+	constructor(supported: readonly string[] = SUPPORTED_ENCRYPTION) {
+		super(supported);
+		this.message = `Encryption refused: this agent could not read its record of which peers use ${HYBRID_ENCRYPTION}, so it cannot tell whether nip44 would be a downgrade. Nothing was sent.`;
+		this.name = "AgxEncryptionRecordUnavailableError";
+	}
+}
+
+/**
  * Pick the scheme to send with: the first one in OUR preference order that the
  * peer also lists. The peer's own order does not matter, and a scheme further
  * down our list is never chosen while one above it is common, so a peer that

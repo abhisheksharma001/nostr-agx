@@ -3,9 +3,14 @@
  * newest time this agent saw evidence that the peer uses hybrid. Evidence is
  * either the peer's signed Agent Card listing hybrid with a well-formed key
  * (the card's `created_at`), or a hybrid seal from the peer that this agent
- * opened (the rumor's `created_at`, never later than now). A hybrid sender
- * refuses `nip44` to a peer in the record unless a card NEWER than the record
- * drops hybrid (see `allowedAfterHybridSeen`).
+ * opened (the rumor's `created_at`, or now if that is earlier). A hybrid
+ * sender refuses `nip44` to a peer in the record unless a card NEWER than the
+ * record drops hybrid (see `allowedAfterHybridSeen`).
+ *
+ * The store holds only peers this agent sends to: card sightings, and an
+ * inbound sighting once this agent sends to (or replies to) that peer. Other
+ * inbound sightings stay in a bounded list in memory
+ * ({@link createRecentSightings}), so strangers cannot fill the store.
  *
  * A host that starts a new process per send (the CLI's `agx send`) supplies a
  * store that persists; the library default lives in memory for the life of
@@ -67,3 +72,42 @@ export function createMemoryHybridSeenStore(options?: {
 		},
 	};
 }
+
+/** How many inbound sightings (peers whose hybrid seal this agent opened but
+ * has not sent to) are kept in memory. Past it, the oldest is dropped. */
+export const HYBRID_INBOUND_SEEN_MAX = 4_096;
+
+/**
+ * Sightings kept in memory with a size limit. Max-merge like a store, but when
+ * full the least recently recorded peer is dropped to make room. For sightings
+ * that may be lost without harm to the persistent record: inbound sightings of
+ * strangers, and the in-process copy kept in front of the store.
+ */
+export function createRecentSightings(max: number) {
+	const seen = new Map<string, number>();
+	return {
+		get: (peer: string): number | undefined => seen.get(peer),
+		record(peer: string, createdAt: number): void {
+			if (!isSightingTime(createdAt)) {
+				return;
+			}
+			const current = seen.get(peer);
+			seen.delete(peer);
+			seen.set(peer, Math.max(current ?? 0, createdAt));
+			if (seen.size > max) {
+				const oldest = seen.keys().next().value;
+				if (oldest !== undefined) {
+					seen.delete(oldest);
+				}
+			}
+		},
+		forget(peer: string, newerThan: number): void {
+			const current = seen.get(peer);
+			if (current !== undefined && newerThan > current) {
+				seen.delete(peer);
+			}
+		},
+	};
+}
+
+export type RecentSightings = ReturnType<typeof createRecentSightings>;

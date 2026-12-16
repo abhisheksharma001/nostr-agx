@@ -30,6 +30,7 @@ import {
 } from "./discovery";
 import {
 	AgxEncryptionDowngradeError,
+	AgxEncryptionRecordUnavailableError,
 	AgxNoCommonEncryptionError,
 	allowedAfterHybridSeen,
 	chooseEncryption,
@@ -38,7 +39,14 @@ import {
 	supportedEncryption,
 } from "./encryption";
 import { mlKemPublicKeyFromSecretKey } from "./hybrid";
-import { createMemoryHybridSeenStore, type HybridSeenStore } from "./hybrid-seen";
+import {
+	createMemoryHybridSeenStore,
+	createRecentSightings,
+	HYBRID_INBOUND_SEEN_MAX,
+	HYBRID_SEEN_MAX_PEERS,
+	type HybridSeenStore,
+	type RecentSightings,
+} from "./hybrid-seen";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
@@ -196,9 +204,37 @@ function defaultSeenStore(ourPubkey: string): HybridSeenStore {
 	return store;
 }
 
-/** Test-only: forgets which peers were seen with hybrid (the default stores). */
+/**
+ * Sightings kept in memory per identity of ours, alongside whatever store the
+ * host supplies (review N2, m-b):
+ *  - `inbound`: peers whose hybrid seal we opened but have not sent to. Never
+ *    written to the store, so strangers cannot fill it; bounded by
+ *    {@link HYBRID_INBOUND_SEEN_MAX}, dropping the oldest. Saved to the store
+ *    when we send (or reply) to that peer.
+ *  - `saved`: an in-process copy of every sighting written to the store, so a
+ *    failed write still protects this process.
+ * Module-scoped, so a host that receives on one transport and replies on
+ * another (same identity) is covered.
+ */
+const memorySightings = new Map<string, { inbound: RecentSightings; saved: RecentSightings }>();
+
+function sightingsFor(ourPubkey: string) {
+	let entry = memorySightings.get(ourPubkey);
+	if (!entry) {
+		entry = {
+			inbound: createRecentSightings(HYBRID_INBOUND_SEEN_MAX),
+			saved: createRecentSightings(HYBRID_SEEN_MAX_PEERS),
+		};
+		memorySightings.set(ourPubkey, entry);
+	}
+	return entry;
+}
+
+/** Test-only: forgets which peers were seen with hybrid (the default stores
+ * and the in-memory sightings), as a new process would. */
 export function __resetHybridSeenForTests(): void {
 	defaultSeenStores.clear();
+	memorySightings.clear();
 }
 
 /** Drops every cached copy of `pubkey`'s card, whichever identity or relay set
@@ -243,6 +279,8 @@ export class NostrTransport implements AgxTransport {
 	readonly #mlKemSecretKeys: readonly Uint8Array[];
 	/** Which peers were seen using hybrid (unused when hybrid is off). */
 	private readonly hybridSeen: HybridSeenStore;
+	/** In-memory sightings for our identity (see {@link sightingsFor}). */
+	private readonly memorySeen: { inbound: RecentSightings; saved: RecentSightings };
 	/** Warned once that the sighting store is full. */
 	private warnedSeenFull = false;
 	/** The public half of the current key, for the Agent Card. */
@@ -337,6 +375,7 @@ export class NostrTransport implements AgxTransport {
 			? [config.mlKem.secretKey, ...(config.mlKem.retiredSecretKeys ?? [])]
 			: [];
 		this.hybridSeen = config.mlKem?.seenStore ?? defaultSeenStore(publicKey);
+		this.memorySeen = sightingsFor(publicKey);
 		this.mlKemPublicKey = config.mlKem
 			? mlKemPublicKeyFromSecretKey(config.mlKem.secretKey)
 			: undefined;
@@ -508,36 +547,90 @@ export class NostrTransport implements AgxTransport {
 			return { scheme };
 		}
 		const key = view?.mlKem768PublicKey ?? undefined;
+		// We are sending to this peer: an inbound sighting of it is now worth
+		// saving (review N2).
+		const inboundAt = this.memorySeen.inbound.get(recipient);
+		if (inboundAt !== undefined) {
+			this.recordSighting(recipient, inboundAt);
+		}
 		if (scheme === HYBRID_ENCRYPTION) {
 			// Only a well-formed key counts (right length, canonical base64): with
 			// none the seal is refused anyway. FIPS 203's modulus check runs when
-			// the seal is made, after this.
+			// the seal is made, after this. A card's time is not clamped to our
+			// clock (review m-c): a future time only protects the peer that signed it.
 			if (key && view) {
 				this.recordSighting(recipient, view.createdAt);
 			}
 			return { scheme, recipientMlKemPublicKey: key };
 		}
-		const seenAt = this.hybridSeen.get(recipient);
+		const seenAt = this.seenAt(recipient);
 		if (!allowedAfterHybridSeen(scheme, seenAt, view?.createdAt ?? null)) {
 			throw new AgxEncryptionDowngradeError(this.encryption);
 		}
 		if (seenAt !== undefined && view) {
 			// A newer signed card withdrew it.
-			this.hybridSeen.forget(recipient, view.createdAt);
+			this.forgetSighting(recipient, view.createdAt);
 		}
 		return { scheme };
 	}
 
 	/**
-	 * Record that `peer` was seen using hybrid at `createdAt` (a card's, or the
-	 * rumor's of a hybrid seal it sent us, never later than now). A store that
-	 * is full is warned about once; a store that fails is logged. Neither stops
-	 * the send or the poll that found the sighting.
+	 * The newest sighting of `peer` from any source: the store, the in-process
+	 * copy, and inbound sightings. A store that cannot be read is a refusal in
+	 * fixed words (review m-d); its error is logged only.
+	 */
+	private seenAt(peer: string): number | undefined {
+		let stored: number | undefined;
+		try {
+			stored = this.hybridSeen.get(peer);
+		} catch (err) {
+			this.logger?.warn?.(
+				"AGX: could not read the nip44+mlkem768 sighting record; not publishing",
+				{ peer, error: err instanceof Error ? err.message : String(err) },
+			);
+			throw new AgxEncryptionRecordUnavailableError(this.encryption);
+		}
+		const times = [
+			stored,
+			this.memorySeen.saved.get(peer),
+			this.memorySeen.inbound.get(peer),
+		].filter((t): t is number => t !== undefined);
+		return times.length > 0 ? Math.max(...times) : undefined;
+	}
+
+	/** Drop `peer` everywhere, for a signed card at `newerThan` that withdrew
+	 * hybrid. A store that fails is logged; the in-memory copies still go. */
+	private forgetSighting(peer: string, newerThan: number): void {
+		this.memorySeen.saved.forget(peer, newerThan);
+		this.memorySeen.inbound.forget(peer, newerThan);
+		try {
+			this.hybridSeen.forget(peer, newerThan);
+		} catch (err) {
+			this.logger?.warn?.(
+				"AGX: could not update the nip44+mlkem768 sighting record",
+				{ peer, error: err instanceof Error ? err.message : String(err) },
+			);
+		}
+	}
+
+	/** Note a hybrid seal from `peer` that this agent opened. Kept in memory
+	 * only (review N2); the rumor's time is clamped to now. */
+	private noteInboundSighting(peer: string, rumorCreatedAt: number): void {
+		this.memorySeen.inbound.record(peer, Math.min(rumorCreatedAt, nowSec()));
+	}
+
+	/**
+	 * Save that `peer` was seen using hybrid at `createdAt` (a card's time, or
+	 * an inbound sighting's, already clamped). The in-process copy is written
+	 * first, so a store that is full or fails still protects this process
+	 * (review m-b). A full store is warned about once; a failing one is logged.
+	 * Neither stops the send.
 	 */
 	private recordSighting(peer: string, createdAt: number): void {
+		this.memorySeen.saved.record(peer, createdAt);
 		let recorded: boolean;
 		try {
-			recorded = this.hybridSeen.record(peer, Math.min(createdAt, nowSec()));
+			recorded = this.hybridSeen.record(peer, createdAt);
 		} catch (err) {
 			this.logger?.warn?.(
 				"AGX: could not record that a peer uses nip44+mlkem768; its downgrade protection is not saved",
@@ -1147,7 +1240,7 @@ export class NostrTransport implements AgxTransport {
 			if (unwrapped.scheme === HYBRID_ENCRYPTION) {
 				// A seal it opened proves the sender uses hybrid: replies and
 				// results to it refuse nip44 like any peer seen with hybrid.
-				this.recordSighting(unwrapped.from, unwrapped.rumor.created_at);
+				this.noteInboundSighting(unwrapped.from, unwrapped.rumor.created_at);
 			}
 			// A receipt with a status a newer peer added: ignored, by the spec,
 			// rather than counted and warned about as malformed. Recorded as seen
@@ -1354,7 +1447,7 @@ export class NostrTransport implements AgxTransport {
 			pubkey: this.publicKey,
 			mlKemSecretKeys: this.#mlKemSecretKeys,
 			onHybridOpened: (from, rumorCreatedAt) =>
-				this.recordSighting(from, rumorCreatedAt),
+				this.noteInboundSighting(from, rumorCreatedAt),
 			logger: this.logger,
 			ws: this.ws,
 			isKnown: async (transportIds) => {

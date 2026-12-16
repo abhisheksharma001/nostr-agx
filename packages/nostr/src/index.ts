@@ -53,6 +53,7 @@ export {
 } from "./hybrid";
 export {
 	createMemoryHybridSeenStore,
+	HYBRID_INBOUND_SEEN_MAX,
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
 	isSightingTime,
