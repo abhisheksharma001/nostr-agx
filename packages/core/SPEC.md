@@ -177,10 +177,13 @@ Limits of this rule:
 - An inbound sighting of a peer this agent has not sent to does not outlive the process, and the
   in-memory list drops the oldest when strangers flood it; such a peer, if its card is then hidden,
   has first-contact protection only.
-- No reply for a hybrid requester without a card (review N1, open owner decision). A responder with
-  hybrid on that opened a hybrid request refuses to answer with `nip44`, and seals hybrid only to a
-  key from the requester's card. A requester that never published its card with the key therefore
-  gets no result and no receipt, only a timeout. `agx identity hybrid-key` warns about this.
+- A peer that sent hybrid without the sender key tag (an older build) and has no card cannot be
+  answered: nip44 is refused and there is no key to seal to. The current build always carries the
+  tag (see "Sender key in the rumor"), so a hybrid requester without a card is answered.
+- A key learned from a message of a peer this agent has not answered stays in memory only (the same
+  bounded list as inbound sightings, 4,096 peers, oldest dropped); a saved key may be dropped when
+  the store's key cap is reached (reference 1,000, oldest first), and a later reply then needs the
+  card again. Dropping a key is never a downgrade: the sighting stays.
 - The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
   card sits elsewhere reads as legacy.
 - Receipts (`3839`) from an agent with hybrid on are negotiated like messages (same scheme, same
@@ -252,6 +255,29 @@ live listener) and then discarded, so no sender can make it be opened again on e
 content starting `agx-hybrid-` counts as a hybrid scheme here, so a later version reads as a scheme
 this agent cannot open rather than as junk; only a seal whose signature checks out can get this far.
 
+Sender key in the rumor (normative). A sender with hybrid on **MUST** put its own current ML-KEM-768
+`ek` in the rumor of every message, result and receipt it seals with `nip44+mlkem768`, as the tag
+`["agx-mlkem768", "<base64 ek>"]` (RFC 4648 with padding, 1,580 characters), and **MUST NOT** put it
+in a rumor sealed with `nip44`, so a classical message never says the sender holds a key. The rumor
+is encrypted and its author is the verified seal signer, so the key is as much the sender's as one
+from its signed card; a peer can answer a requester that never published a card.
+
+A recipient reads the tag only from a rumor it opened from a `nip44+mlkem768` seal, after every check
+above, and accepts it only if the value is exactly 1,580 characters (checked before decoding),
+canonical base64 of exactly 1,184 bytes, and passes FIPS 203's §7.2 check (every 12-bit coefficient
+below q = 3,329). A tag that fails, or more than one such tag, is ignored and logged; the message is
+still delivered. The tag in a `nip44` seal is ignored.
+
+Which key a reply uses: the peer's newest signed word wins. The message's time is its rumor's
+`created_at`, or now if that is later; the card's is its `created_at` as signed. A message newer than
+the card, or with no card, is answered by `nip44+mlkem768` to the message's key. A card at least as
+new as the message decides as before: its key if it lists hybrid, and a card that no longer lists
+hybrid allows `nip44` (the no-downgrade rule) and drops the learned key. A key is replaced only by one
+from a newer message, so a relay replaying an older message cannot roll it back. A learned key is
+kept like an inbound sighting ("What is saved"): in memory until the agent sends or replies to that
+peer, then saved with the sighting (reference CLI: in `hybrid-seen.json`, with the same lock and
+permissions).
+
 Not a NIP-59 seal. On this path the kind-`13` content is not a NIP-44 payload, so a generic NIP-59
 reader cannot open it: it is an AGX extension, used only with a peer that advertised it. Only the
 wrap must stay NIP-59 conformant, and it does. The scheme name is never put in a seal tag (NIP-59:
@@ -275,6 +301,11 @@ Limits.
   same as `nip44`, because the prefix fits in the padding the wrap already has at that size. Small
   messages grow: a 1,000-byte rumor makes a wrap about 2 KB larger. No hybrid wrap is smaller than
   about 4 KB, so a relay can tell that a pair uses hybrid.
+- The sender key tag takes 1,600 bytes of the rumor (reference `MLKEM_KEY_TAG_BYTES`), inside the same
+  28,672-byte bound. The reference counts it for every send of an agent with hybrid on (the size
+  check runs before the scheme is chosen), so such an agent's largest ASCII body is 25,871
+  characters, against 27,400 (`MAX_BODY`) with hybrid off; a larger one is refused as too large
+  before anything is signed.
 - The reference ML-KEM-768 is `@noble/post-quantum` (pure JavaScript, not independently audited, and
   makes no constant-time claim).
 

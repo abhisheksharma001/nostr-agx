@@ -9,9 +9,14 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import {
+	dropOldestKeys,
+	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
 	isSightingTime,
+	type LearnedKey,
+	mlKemPublicKeyToBase64,
+	parseMlKemPublicKeyBase64,
 } from "@nostr-agx/nostr";
 import { z } from "zod";
 import { AgxCliError, configError, EXIT } from "./errors.js";
@@ -22,8 +27,12 @@ import { ensureDir, hybridSeenPath, isTooPermissive, writePrivateJson } from "./
  * `@nostr-agx/nostr`), kept in `profiles/<name>/hybrid-seen.json` so that it
  * outlives the process: each `agx send` is a process of its own.
  *
- * File: `{ "version": 1, "peers": { "<hex pubkey>": <unix seconds> } }`,
- * written like the other private files (0600, 0700 folder, atomic rename).
+ * File: `{ "version": 1, "peers": { "<hex pubkey>": <unix seconds> },
+ * "keys"?: { "<hex pubkey>": { "ek": <base64 ML-KEM-768 key>, "at": <unix
+ * seconds> } } }`, written like the other private files (0600, 0700 folder,
+ * atomic rename). `keys` holds the newest key each peer sent in a hybrid
+ * message this agent answered (review N1), each checked like a card key on
+ * every read; capped at {@link HYBRID_SEEN_MAX_KEYS}, oldest dropped first.
  *
  * Every read goes to the file. Every write holds a lock file
  * (`hybrid-seen.json.lock`, made with O_EXCL) while it reads the file again,
@@ -47,6 +56,12 @@ const fileSchema = z.object({
 		z.string().regex(/^[0-9a-f]{64}$/),
 		z.number().refine(isSightingTime),
 	),
+	keys: z
+		.record(
+			z.string().regex(/^[0-9a-f]{64}$/),
+			z.object({ ek: z.string().max(1_580), at: z.number().refine(isSightingTime) }).strict(),
+		)
+		.optional(),
 });
 
 /** A lock file older than this was left by a process that died. A write
@@ -107,16 +122,17 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: () => T): T {
 
 export function fileHybridSeenStore(
 	profile: string,
-	options?: { maxPeers?: number; lockTimeoutMs?: number },
+	options?: { maxPeers?: number; maxKeys?: number; lockTimeoutMs?: number },
 ): HybridSeenStore & { check(): void } {
 	const path = hybridSeenPath(profile);
 	const lockPath = `${path}.lock`;
 	const maxPeers = options?.maxPeers ?? HYBRID_SEEN_MAX_PEERS;
+	const maxKeys = options?.maxKeys ?? HYBRID_SEEN_MAX_KEYS;
 	const lockTimeoutMs = options?.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
 
-	const read = (): Record<string, number> => {
+	const read = (): { peers: Record<string, number>; keys: Map<string, LearnedKey> } => {
 		if (!existsSync(path)) {
-			return {};
+			return { peers: {}, keys: new Map() };
 		}
 		if (isTooPermissive(path)) {
 			throw new AgxCliError(
@@ -139,11 +155,27 @@ export function fileHybridSeenStore(
 		if (!parsed.success) {
 			throw invalid();
 		}
-		return parsed.data.peers;
+		// Each key passes the same checks as one read from a message.
+		const keys = new Map<string, LearnedKey>();
+		for (const [peer, { ek, at }] of Object.entries(parsed.data.keys ?? {})) {
+			const key = parseMlKemPublicKeyBase64(ek);
+			if (!key) {
+				throw invalid();
+			}
+			keys.set(peer, { key, at });
+		}
+		return { peers: parsed.data.peers, keys };
 	};
 
-	const write = (peers: Record<string, number>): void => {
-		writePrivateJson(path, { version: 1, peers });
+	const write = (peers: Record<string, number>, keys: Map<string, LearnedKey>): void => {
+		const keyEntries = [...keys].map(
+			([peer, { key, at }]) => [peer, { ek: mlKemPublicKeyToBase64(key), at }] as const,
+		);
+		writePrivateJson(path, {
+			version: 1,
+			peers,
+			...(keyEntries.length > 0 ? { keys: Object.fromEntries(keyEntries) } : {}),
+		});
 	};
 
 	return {
@@ -151,31 +183,53 @@ export function fileHybridSeenStore(
 		check: () => {
 			read();
 		},
-		get: (peer) => read()[peer],
+		get: (peer) => read().peers[peer],
+		getKey: (peer) => read().keys.get(peer),
 		record(peer, createdAt) {
 			if (!isSightingTime(createdAt)) {
 				return false;
 			}
 			return withLock(lockPath, lockTimeoutMs, () => {
-				const peers = read();
+				const { peers, keys } = read();
 				const current = peers[peer];
 				if (current === undefined && Object.keys(peers).length >= maxPeers) {
 					return false;
 				}
 				if (current === undefined || current < createdAt) {
-					write({ ...peers, [peer]: createdAt });
+					write({ ...peers, [peer]: createdAt }, keys);
 				}
 				return true;
 			});
 		},
+		recordKey(peer, key, at) {
+			if (!isSightingTime(at) || !/^[0-9a-f]{64}$/.test(peer)) {
+				return;
+			}
+			withLock(lockPath, lockTimeoutMs, () => {
+				const { peers, keys } = read();
+				if ((keys.get(peer)?.at ?? -1) >= at) {
+					return;
+				}
+				keys.set(peer, { key, at });
+				dropOldestKeys(keys, maxKeys);
+				write(peers, keys);
+			});
+		},
 		forget(peer, newerThan) {
 			withLock(lockPath, lockTimeoutMs, () => {
-				const peers = read();
+				const { peers, keys } = read();
 				const current = peers[peer];
-				if (current !== undefined && newerThan > current) {
-					const { [peer]: _dropped, ...rest } = peers;
-					write(rest);
+				const key = keys.get(peer);
+				const dropPeer = current !== undefined && newerThan > current;
+				const dropKey = key !== undefined && newerThan > key.at;
+				if (!dropPeer && !dropKey) {
+					return;
 				}
+				const { [peer]: _dropped, ...rest } = peers;
+				if (dropKey) {
+					keys.delete(peer);
+				}
+				write(dropPeer ? rest : peers, keys);
 			});
 		},
 	};

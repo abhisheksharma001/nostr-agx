@@ -157,14 +157,8 @@ describe("hybrid on a real relay", () => {
 		expect(direct.ok).toBe(true);
 		expect(sealsTo(responder).length).toBeGreaterThan(0);
 		expect(sealsTo(responder).every(isHybrid)).toBe(true);
-
-		// A requester that never heard from the responder has no key for it, and
-		// refuses rather than falls back to nip44.
-		const fresh = await agent(true);
-		const before = sealsTo(responder).length;
-		expect((await fresh.transport.publishMessage(responder.publicKey, { text: "first" })).ok).toBe(false);
-		expect(sealsTo(responder).length).toBe(before);
-		await fresh.transport.stop();
+		// (A sender that saw the responder use hybrid but holds no key for it
+		// still refuses: the second-process test below.)
 	}, 30_000);
 
 	it("a hybrid requester that never published a card gets its result and receipt, both hybrid (review N1)", async () => {
