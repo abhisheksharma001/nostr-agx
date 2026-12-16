@@ -331,12 +331,14 @@ export function buildProgram(): Command {
 	hybridKey
 		.command("list")
 		.description("list the current key and the retired ones by fingerprint (never the keys)")
+		.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) })
 		.action((options) => identityHybridKeyListCommand(withGlobals(options)));
 	hybridKey
 		.command("rotate")
 		.description(
 			"make a new key and keep the old one for 31 days, to open messages already sealed to it (what --force does)",
 		)
+		.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) })
 		.action((options) => identityHybridKeyRotateCommand(withGlobals(options)));
 	hybridKey
 		.command("revoke [fingerprint]")
@@ -348,12 +350,14 @@ export function buildProgram(): Command {
 			"destroy the current key and make a new one at once; the old one is not kept",
 		)
 		.option("--yes", "confirm --current: it cannot be undone")
+		.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) })
 		.action((fingerprint, options) =>
 			identityHybridKeyRevokeCommand(fingerprint, withGlobals(options)),
 		);
 	// Like `gateway`: its own action AND subcommands, so a mistyped word is "too many
 	// arguments" and would quote a hex key typed there. Set only now, after the subcommands
-	// exist: configureOutput builds a NEW object, and commands created earlier keep the root's.
+	// exist: configureOutput builds a NEW object, and commands created earlier keep the root's,
+	// so list, rotate and revoke each set it themselves above, and `hybrid-key` here.
 	hybridKey.configureOutput({ outputError: (text, write) => write(parserErrorText(text, true)) });
 	identity
 		.command("show")
