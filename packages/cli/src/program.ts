@@ -22,6 +22,7 @@ import {
 	identityExportCommand,
 	identityHybridKeyCommand,
 	identityHybridKeyListCommand,
+	identityHybridKeyRevokeCommand,
 	identityImportCommand,
 	identityNewCommand,
 	identityShowCommand,
@@ -329,6 +330,14 @@ export function buildProgram(): Command {
 		.command("list")
 		.description("list the current key and the retired ones by fingerprint (never the keys)")
 		.action((options) => identityHybridKeyListCommand(withGlobals(options)));
+	hybridKey
+		.command("revoke [fingerprint]")
+		.description(
+			"destroy one retired key now, by its fingerprint (messages still sealed to it can no longer be opened)",
+		)
+		.action((fingerprint, options) =>
+			identityHybridKeyRevokeCommand(fingerprint, withGlobals(options)),
+		);
 	identity
 		.command("show")
 		.description("print this agent's npub")

@@ -12,7 +12,7 @@ import {
 	resolveProfileName,
 	updateProfile,
 } from "../lib/config.js";
-import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
+import { AgxCliError, configError, EXIT, usageError } from "../lib/errors.js";
 import {
 	createIdentity,
 	createMlKemKey,
@@ -23,8 +23,11 @@ import {
 	identityExists,
 	listMlKemKeys,
 	loadMlKemSecretKey,
+	mlKemFingerprint,
 	mlKemKeyExists,
 	saveMlKemKey,
+	storedMlKemFingerprint,
+	withoutRetiredMlKemKey,
 	identityFromSecret,
 	loadIdentity,
 	loadIdentityFile,
@@ -141,12 +144,82 @@ export function identityHybridKeyListCommand(options: IdentityOptions): void {
 		],
 		["key", "fingerprint", "created / retired", "expires"],
 	);
+	if (listing.retired.length > 0) {
+		say("");
+		info("Destroy a retired key now:  agx identity hybrid-key revoke <fingerprint>");
+	}
 	json({
 		enabled: true,
 		scheme: HYBRID_ENCRYPTION,
 		file: mlKemKeyPath(profileName),
 		...listing,
 	});
+}
+
+const FINGERPRINT_TEXT = /^[0-9a-f]{16}$/;
+
+/**
+ * `agx identity hybrid-key revoke <fingerprint>`: destroy ONE retired key now.
+ * The file is rewritten without it (the same atomic write as any other change)
+ * and every other key stays as it was. The current key is refused: it has its
+ * own command. A file that other users can read is still handled, since
+ * rewriting it makes it private again. The argument is never repeated unless it
+ * is a well-formed fingerprint, because a secret key may have been pasted there.
+ */
+export function identityHybridKeyRevokeCommand(
+	fingerprintArg: string | undefined,
+	options: IdentityOptions,
+): void {
+	const profileName = resolveProfileName(options.profile);
+	if (fingerprintArg === undefined) {
+		throw usageError(
+			"Say which key to revoke.",
+			"A retired key, by the fingerprint that `list` shows:\n    agx identity hybrid-key revoke <fingerprint>\n  The fingerprints:\n    agx identity hybrid-key list",
+		);
+	}
+	const fingerprint = fingerprintArg.trim().toLowerCase();
+	if (!FINGERPRINT_TEXT.test(fingerprint)) {
+		throw usageError(
+			"That is not a key fingerprint. A fingerprint is 16 hex characters, as `list` shows it.",
+			"agx identity hybrid-key list",
+		);
+	}
+	const read = readMlKemKeyFile(profileName, { allowInsecurePerms: true });
+	if (!read) {
+		throw hybridIsOffError(profileName, "revoke");
+	}
+	const current = mlKemFingerprint(read.secretKey);
+	if (fingerprint === current) {
+		throw usageError(
+			`${fingerprint} is the current key, not a retired one.`,
+			"To destroy the current key and make a new one at once:\n    agx identity hybrid-key revoke --current --yes",
+		);
+	}
+	const next = withoutRetiredMlKemKey(read.file, fingerprint);
+	if (!next) {
+		throw usageError(
+			`No key with fingerprint ${fingerprint} in profile "${profileName}".`,
+			"agx identity hybrid-key list",
+		);
+	}
+	saveMlKemKey(profileName, next);
+	ok(`Destroyed retired key ${fingerprint}.`);
+	warn("Messages still sealed to that key can no longer be opened.");
+	info(
+		"A running `agx serve` or `agx gateway` keeps the keys it loaded when it started: restart it to drop this one from memory.",
+	);
+	json({
+		revoked: fingerprint,
+		current,
+		retired: (next.retired ?? []).map((r) => storedMlKemFingerprint(r.secretKey)),
+	});
+}
+
+function hybridIsOffError(profileName: string, verb: string): AgxCliError {
+	return configError(
+		`Profile "${profileName}" has no ML-KEM key, so hybrid is off and there is nothing to ${verb}.`,
+		"To turn hybrid on:  agx identity hybrid-key",
+	);
 }
 
 function alreadyHasKeyError(profileName: string): AgxCliError {
