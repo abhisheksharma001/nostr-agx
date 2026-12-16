@@ -3,6 +3,7 @@ import { NostrTransport } from "@nostr-agx/nostr";
 import WebSocket, { type ClientOptions } from "ws";
 import type { Profile } from "./config.js";
 import { configError } from "./errors.js";
+import { fileHybridSeenStore } from "./hybrid-seen-file.js";
 import type { Identity } from "./identity.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
 
@@ -74,9 +75,16 @@ export function createTransport(
 		ws: withHandshakeTimeout(HANDSHAKE_TIMEOUT_MS),
 		logger,
 		relayProxy,
-		// Hybrid (nip44+mlkem768) is on exactly when the profile holds a key.
+		// Hybrid (nip44+mlkem768) is on exactly when the profile holds a key. The
+		// no-downgrade record lives in the profile, so it outlasts this process.
 		...(identity.mlKemSecretKey
-			? { mlKem: { secretKey: identity.mlKemSecretKey } }
+			? {
+					mlKem: {
+						secretKey: identity.mlKemSecretKey,
+						retiredSecretKeys: identity.mlKemRetiredSecretKeys ?? [],
+						seenStore: fileHybridSeenStore(options.profileName ?? "default"),
+					},
+				}
 			: {}),
 	});
 }

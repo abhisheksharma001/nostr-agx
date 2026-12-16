@@ -7,6 +7,7 @@ import {
 	HYBRID_ENCRYPTION,
 	hexToBytes,
 	localSigner,
+	MAX_EXPIRATION_SEC,
 	MLKEM768_SECRET_KEY_BYTES,
 	mlKemPublicKeyFromSecretKey,
 	publicKeyFromSecret,
@@ -49,12 +50,17 @@ export interface Identity {
 	/** The ML-KEM-768 secret key, only when this profile has hybrid
 	 * (`nip44+mlkem768`) turned on. */
 	mlKemSecretKey?: Uint8Array;
+	/** ML-KEM keys this one replaced, newest first, still kept to open wraps
+	 * sealed to them. Never advertised. */
+	mlKemRetiredSecretKeys?: Uint8Array[];
 }
 
 /**
  * The ML-KEM-768 key that turns hybrid on for a profile, kept next to the
  * identity with the same protection (0600 file, 0700 folder, atomic write,
- * refused when other users can read it).
+ * refused when other users can read it). Not part of `agx identity export`:
+ * a profile moved to another machine has hybrid off until `agx identity
+ * hybrid-key` is run there (and its peers see the new key).
  *
  * Stored as the full 2,400-byte FIPS 203 decapsulation key, base64 (3,200
  * characters), not the 64-byte seed (d, z). Both are allowed by FIPS 203
@@ -64,23 +70,57 @@ export interface Identity {
  * cannot give) and because `@nostr-agx/nostr` keeps key generation free of any
  * seed input, so no code path can rebuild an ML-KEM key from caller bytes.
  * Never derived from the Nostr secret key.
+ *
+ * Replacing the key (`agx identity hybrid-key --force`) keeps the old one in
+ * `retired`, newest first: at most {@link MLKEM_RETIRED_MAX}, each for
+ * {@link MLKEM_RETIRED_KEEP_SEC} after it was replaced. That is the longest a
+ * gift wrap may live (`MAX_EXPIRATION_SEC`), so by then every wrap sealed to
+ * it has expired. A retired key only opens; it is never advertised.
  */
+const KEY_CHARS = 4 * Math.ceil(MLKEM768_SECRET_KEY_BYTES / 3);
+export const MLKEM_RETIRED_MAX = 3;
+export const MLKEM_RETIRED_KEEP_SEC = MAX_EXPIRATION_SEC;
+
+const isoTime = z.string().refine((t) => !Number.isNaN(Date.parse(t)));
+
 const mlKemKeyFileSchema = z.object({
 	version: z.literal(1),
 	scheme: z.literal(HYBRID_ENCRYPTION),
-	secretKey: z.string().length(4 * Math.ceil(MLKEM768_SECRET_KEY_BYTES / 3)),
+	secretKey: z.string().length(KEY_CHARS),
 	createdAt: z.string(),
+	retired: z
+		.array(z.object({ secretKey: z.string().length(KEY_CHARS), retiredAt: isoTime }))
+		.max(MLKEM_RETIRED_MAX)
+		.optional(),
 });
 
 export type MlKemKeyFile = z.infer<typeof mlKemKeyFileSchema>;
+type RetiredEntry = NonNullable<MlKemKeyFile["retired"]>[number];
 
-export function createMlKemKeyFile(): MlKemKeyFile {
+/** The retired entries still inside their keep window. */
+function liveRetired(retired: MlKemKeyFile["retired"], nowMs = Date.now()): RetiredEntry[] {
+	return (retired ?? []).filter(
+		(r) => nowMs - Date.parse(r.retiredAt) < MLKEM_RETIRED_KEEP_SEC * 1000,
+	);
+}
+
+/** A new key file; given the file it replaces, that file's key (and its own
+ * retired keys still in their window) are kept as retired keys. */
+export function createMlKemKeyFile(replacing?: MlKemKeyFile): MlKemKeyFile {
 	const { secretKey } = generateMlKemKeyPair();
+	const now = new Date().toISOString();
+	const retired = replacing
+		? [
+				{ secretKey: replacing.secretKey, retiredAt: now },
+				...liveRetired(replacing.retired),
+			].slice(0, MLKEM_RETIRED_MAX)
+		: [];
 	return {
 		version: 1,
 		scheme: HYBRID_ENCRYPTION,
 		secretKey: Buffer.from(secretKey).toString("base64"),
-		createdAt: new Date().toISOString(),
+		createdAt: now,
+		...(retired.length > 0 ? { retired } : {}),
 	};
 }
 
@@ -92,13 +132,15 @@ export function mlKemKeyExists(profile: string): boolean {
 	return existsSync(mlKemKeyPath(profile));
 }
 
-/** The profile's ML-KEM-768 secret key, or undefined when hybrid is off (no
- * file). A file that is too open, malformed, or fails the FIPS 203 check is a
- * configuration error, in fixed words that never quote the file. */
-export function loadMlKemSecretKey(
+/** The profile's ML-KEM key file, checked: undefined when hybrid is off (no
+ * file). A file that is too open, malformed, or holds a key that fails the
+ * FIPS 203 check is a configuration error, in fixed words that never quote the
+ * file. Returns the decoded current key and the retired keys still in their
+ * window. */
+export function readMlKemKeyFile(
 	profile: string,
 	options?: { allowInsecurePerms?: boolean },
-): Uint8Array | undefined {
+): { file: MlKemKeyFile; secretKey: Uint8Array; retired: Uint8Array[] } | undefined {
 	const path = mlKemKeyPath(profile);
 	if (!existsSync(path)) {
 		return undefined;
@@ -106,7 +148,7 @@ export function loadMlKemSecretKey(
 	if (!options?.allowInsecurePerms && isTooPermissive(path)) {
 		throw new AgxCliError(
 			`${path} is readable by other users and holds your ML-KEM secret key.`,
-			{ exitCode: EXIT.config, remediation: `chmod 600 ${path}` },
+			{ exitCode: EXIT.config, remediation: `chmod 600 ${path}\n  (or run: agx doctor --fix-perms)` },
 		);
 	}
 	const invalid = () =>
@@ -124,16 +166,47 @@ export function loadMlKemSecretKey(
 	if (!parsed.success) {
 		throw invalid();
 	}
-	const key = new Uint8Array(Buffer.from(parsed.data.secretKey, "base64"));
-	if (Buffer.from(key).toString("base64") !== parsed.data.secretKey) {
-		throw invalid();
+	const decode = (text: string): Uint8Array => {
+		const key = new Uint8Array(Buffer.from(text, "base64"));
+		if (Buffer.from(key).toString("base64") !== text) {
+			throw invalid();
+		}
+		try {
+			mlKemPublicKeyFromSecretKey(key);
+		} catch {
+			throw invalid();
+		}
+		return key;
+	};
+	return {
+		file: parsed.data,
+		secretKey: decode(parsed.data.secretKey),
+		retired: liveRetired(parsed.data.retired).map((r) => decode(r.secretKey)),
+	};
+}
+
+/** The profile's current ML-KEM-768 secret key, or undefined when hybrid is
+ * off. See {@link readMlKemKeyFile}. */
+export function loadMlKemSecretKey(
+	profile: string,
+	options?: { allowInsecurePerms?: boolean },
+): Uint8Array | undefined {
+	return readMlKemKeyFile(profile, options)?.secretKey;
+}
+
+/**
+ * After the profile's Nostr identity was replaced by another one: a profile
+ * with hybrid on gets a fresh ML-KEM key, with no retired keys. Keeping the old
+ * key would make the new npub advertise the same ML-KEM public key as the old
+ * one, which links the two identities in public; and nothing sealed to the old
+ * key is addressed to the new identity. True when a key was replaced.
+ */
+export function replaceMlKemKeyForNewIdentity(profile: string): boolean {
+	if (!mlKemKeyExists(profile)) {
+		return false;
 	}
-	try {
-		mlKemPublicKeyFromSecretKey(key);
-	} catch {
-		throw invalid();
-	}
-	return key;
+	saveMlKemKey(profile, createMlKemKeyFile());
+	return true;
 }
 
 export function createIdentity(
@@ -254,11 +327,18 @@ export function loadIdentity(
 	options?: { allowInsecurePerms?: boolean },
 ): Identity {
 	const file = loadIdentityFile(profile, options);
-	const mlKemSecretKey = loadMlKemSecretKey(profile, options);
+	const mlKem = readMlKemKeyFile(profile, options);
 	return {
 		signer: localSigner(hexToBytes(file.secretKeyHex)),
 		publicKey: file.publicKey,
 		npub: file.npub,
-		...(mlKemSecretKey ? { mlKemSecretKey } : {}),
+		...(mlKem
+			? {
+					mlKemSecretKey: mlKem.secretKey,
+					...(mlKem.retired.length > 0
+						? { mlKemRetiredSecretKeys: mlKem.retired }
+						: {}),
+				}
+			: {}),
 	};
 }

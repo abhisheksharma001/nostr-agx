@@ -16,6 +16,9 @@ import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
 import {
 	createIdentity,
 	createMlKemKeyFile,
+	type MlKemKeyFile,
+	readMlKemKeyFile,
+	replaceMlKemKeyForNewIdentity,
 	identityExists,
 	loadMlKemSecretKey,
 	mlKemKeyExists,
@@ -71,7 +74,16 @@ export function identityHybridKeyCommand(options: IdentityOptions): void {
 			},
 		);
 	}
-	saveMlKemKey(profileName, createMlKemKeyFile());
+	// The key it replaces stays as a retired key (see createMlKemKeyFile), so
+	// wraps already sealed to it still open until they expire. A file that does
+	// not check out is not kept.
+	let replacing: MlKemKeyFile | undefined;
+	try {
+		replacing = readMlKemKeyFile(profileName, { allowInsecurePerms: true })?.file;
+	} catch {
+		replacing = undefined;
+	}
+	saveMlKemKey(profileName, createMlKemKeyFile(replacing));
 	// Read back through the loader, so what is reported is what will be used.
 	const secretKey = loadMlKemSecretKey(profileName) as Uint8Array;
 	const publicKeySha256 = createHash("sha256")
@@ -107,12 +119,16 @@ export function identityNewCommand(options: IdentityOptions): void {
 	}
 	const identity = createIdentity("generated");
 	saveIdentity(profileName, identity);
+	const mlKemReplaced = replaceMlKemKeyForNewIdentity(profileName);
 
 	heading("identity created");
 	kv("profile", profileName);
 	kv("npub", identity.npub);
 	kv("pubkey", identity.publicKey);
 	kv("file", identityPath(profileName));
+	if (mlKemReplaced) {
+		kv("ML-KEM key", "replaced too (the old one stays with the old identity)");
+	}
 	say("");
 	info(
 		"Register it in an agent index with:  agx register --slug <slug> --display-name <name> --capability <key>",
@@ -163,8 +179,20 @@ export async function identityImportCommand(
 		);
 	}
 	const identity = identityFromSecret(parseSecretInput(raw), "imported");
+	let previous: string | undefined;
+	try {
+		previous = identityExists(profileName)
+			? loadIdentityFile(profileName, { allowInsecurePerms: true }).publicKey
+			: undefined;
+	} catch {
+		previous = undefined;
+	}
 	saveIdentity(profileName, identity);
 	ok(`Imported identity ${identity.npub} into profile "${profileName}".`);
+	// Another identity than before: it must not advertise the old ML-KEM key.
+	if (previous !== identity.publicKey && replaceMlKemKeyForNewIdentity(profileName)) {
+		ok("Replaced the ML-KEM key too (the old one stays with the old identity).");
+	}
 	json({ npub: identity.npub, pubkey: identity.publicKey });
 }
 

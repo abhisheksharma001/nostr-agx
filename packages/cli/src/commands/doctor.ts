@@ -19,8 +19,10 @@ import {
 	agxHome,
 	configPath,
 	credentialsPath,
+	hybridSeenPath,
 	identityPath,
 	isTooPermissive,
+	mlKemKeyPath,
 	pendingLoginLockPath,
 	pendingLoginPath,
 	removePrivateFile,
@@ -394,6 +396,8 @@ export async function doctorCommand(options: DoctorOptions): Promise<void> {
 		credentialsPath(),
 		identityPath(profileName),
 		pendingLoginPath(profileName),
+		mlKemKeyPath(profileName),
+		hybridSeenPath(profileName),
 	].filter(existsSync);
 	const loose = permTargets.filter(isTooPermissive);
 	if (options.fixPerms) {
