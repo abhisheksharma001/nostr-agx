@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { HYBRID_SEEN_MAX_PEERS } from "@nostr-agx/nostr";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -105,5 +105,41 @@ describe("fileHybridSeenStore", () => {
 			{ mode: 0o600 },
 		);
 		expect(() => fileHybridSeenStore("default").get(A)).toThrow(/not a valid agx hybrid-seen file/);
+	});
+});
+
+describe("fileHybridSeenStore, fix round 2", () => {
+	it("refuses a file other users can read, like the key file", () => {
+		const store = fileHybridSeenStore("default");
+		store.record(A, 1);
+		chmodSync(hybridSeenPath("default"), 0o644);
+		expect(() => store.get(A)).toThrow(/readable by other users/);
+	});
+
+	it("writes under a lock file, and leaves none behind (review m-a)", () => {
+		const store = fileHybridSeenStore("default");
+		store.record(A, 1);
+		store.forget(A, 2);
+		expect(existsSync(`${hybridSeenPath("default")}.lock`)).toBe(false);
+	});
+
+	it("waits for a lock another process holds, then gives up with an error", () => {
+		const store = fileHybridSeenStore("default", { lockTimeoutMs: 50 });
+		store.record(A, 1);
+		writeFileSync(`${hybridSeenPath("default")}.lock`, "4242", { mode: 0o600 });
+		expect(() => store.record(B, 1)).toThrow(/locked/);
+		expect(onDisk().peers).toEqual({ [A]: 1 });
+	});
+
+	it("takes over a lock left behind by a process that died", () => {
+		const store = fileHybridSeenStore("default", { lockTimeoutMs: 50 });
+		store.record(A, 1);
+		const lock = `${hybridSeenPath("default")}.lock`;
+		writeFileSync(lock, "4242", { mode: 0o600 });
+		const old = new Date(Date.now() - 60_000);
+		utimesSync(lock, old, old);
+		expect(store.record(B, 1)).toBe(true);
+		expect(onDisk().peers).toEqual({ [A]: 1, [B]: 1 });
+		expect(existsSync(lock)).toBe(false);
 	});
 });

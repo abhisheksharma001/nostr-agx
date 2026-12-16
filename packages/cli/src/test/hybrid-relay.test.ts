@@ -186,7 +186,9 @@ describe("hybrid on a real relay", () => {
 			const server = await client(responder);
 			await server.start({ pollIntervalMs: 200, advertise: true });
 
-			const first = await createTransport(effectiveProfile("default"), loadIdentity("default"));
+			const first = await createTransport(effectiveProfile("default"), loadIdentity("default"), undefined, {
+				profileName: "default",
+			});
 			expect((await first.publishMessage(responder.publicKey, { text: "one" })).ok).toBe(true);
 			await first.stop();
 			expect(
@@ -198,7 +200,9 @@ describe("hybrid on a real relay", () => {
 			vi.useFakeTimers({ toFake: ["Date"] });
 			vi.setSystemTime(Date.now() + 11 * 60 * 1000);
 			const before = sealsTo(responder).length;
-			const second = await createTransport(effectiveProfile("default"), loadIdentity("default"));
+			const second = await createTransport(effectiveProfile("default"), loadIdentity("default"), undefined, {
+				profileName: "default",
+			});
 			const res = await second.publishMessage(responder.publicKey, { text: "two" });
 			await second.stop();
 			expect(res).toMatchObject({ ok: false, code: "no_common_encryption" });

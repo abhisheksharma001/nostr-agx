@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agx, sandbox } from "../test/helpers.js";
 import { effectiveProfile } from "./config.js";
@@ -29,7 +30,9 @@ beforeEach(async () => {
 afterEach(() => box.restore());
 
 async function configFor(): Promise<{ mlKem?: { secretKey: Uint8Array } }> {
-	await createTransport(effectiveProfile("default"), loadIdentity("default"));
+	await createTransport(effectiveProfile("default"), loadIdentity("default"), undefined, {
+		profileName: "default",
+	});
 	return create.mock.calls[0]?.[0] as { mlKem?: { secretKey: Uint8Array } };
 }
 
@@ -60,5 +63,24 @@ describe("createTransport and the profile's ML-KEM key", () => {
 		expect(JSON.parse(readFileSync(hybridSeenPath("default"), "utf8")).peers).toEqual({
 			["d".repeat(64)]: 42,
 		});
+	});
+
+	it("needs the profile name when hybrid is on, rather than share the default profile's record", async () => {
+		await agx("identity", "hybrid-key");
+		await expect(
+			Promise.resolve().then(() =>
+				createTransport(effectiveProfile("default"), loadIdentity("default")),
+			),
+		).rejects.toThrow(/profileName/);
+	});
+
+	it("refuses an unreadable sighting file before anything starts", async () => {
+		await agx("identity", "hybrid-key");
+		mkdirSync(dirname(hybridSeenPath("default")), { recursive: true });
+		writeFileSync(hybridSeenPath("default"), "{broken", { mode: 0o600 });
+		await expect(Promise.resolve().then(() => configFor())).rejects.toThrow(
+			/not a valid agx hybrid-seen file/,
+		);
+		expect(create).not.toHaveBeenCalled();
 	});
 });

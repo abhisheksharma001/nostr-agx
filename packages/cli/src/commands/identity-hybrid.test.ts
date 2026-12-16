@@ -223,3 +223,12 @@ describe("fix round 1 (review m4): the ML-KEM key's life", () => {
 		expect(loadIdentity("default").mlKemSecretKey).toBeUndefined();
 	});
 });
+
+describe("fix round 2: what a requester without a card should know (review N1)", () => {
+	it("hybrid-key warns that replies need the published card", async () => {
+		const run = await agx("identity", "hybrid-key");
+		expect(run.code).toBe(0);
+		expect(run.stderr).toMatch(/Agent Card/);
+		expect(run.stderr).toMatch(/refuse/);
+	});
+});
