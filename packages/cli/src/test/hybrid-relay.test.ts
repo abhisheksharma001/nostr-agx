@@ -11,7 +11,13 @@ import {
 import { nip44 } from "nostr-tools";
 import WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { effectiveProfile } from "../lib/config.js";
+import { loadIdentity } from "../lib/identity.js";
+import { hybridSeenPath } from "../lib/paths.js";
+import { createTransport } from "../lib/transport.js";
 import { type RunningRelay, startRelay } from "../relay/server.js";
+import { agx, sandbox } from "./helpers.js";
 
 // NOS-31 part B end to end: real agents (AgxClient over NostrTransport) on an
 // in-process relay on a free loopback port. Two hybrid agents exchange a task
@@ -148,5 +154,57 @@ describe("hybrid on a real relay", () => {
 		).rejects.toBeInstanceOf(AgxPublishRefusedError);
 		// Nothing was put on the relay for the responder.
 		expect(sealsTo(responder)).toEqual([]);
+	}, 30_000);
+
+	it("a hybrid responder refuses, rather than sends nip44, a result to a hybrid requester whose card is hidden (review T4)", async () => {
+		const requester = await agent(true);
+		const responder = await agent(true);
+		const server = await client(responder);
+		server.handle("echo.upper", (task) => ({
+			upper: String((task.payload as { text: string }).text).toUpperCase(),
+		}));
+		await server.start({ pollIntervalMs: 200, advertise: true });
+		// The requester never publishes its card: the responder learns it uses
+		// hybrid only from the hybrid seal it receives.
+		const caller = await client(requester);
+		await caller.start({ pollIntervalMs: 200, advertise: false });
+		await expect(
+			caller.request(responder.publicKey, "echo.upper", { text: "x" }, { timeoutMs: 4_000 }),
+		).rejects.toThrow();
+		expect(sealsTo(responder).some(isHybrid)).toBe(true);
+		// Nothing classical went back: no result, no receipt.
+		expect(sealsTo(requester).filter((c) => !isHybrid(c))).toEqual([]);
+	}, 30_000);
+
+	it("a second process of the same profile refuses too: the record is in the profile (review M1)", async () => {
+		const box = sandbox();
+		try {
+			expect((await agx("identity", "new")).code).toBe(0);
+			expect((await agx("identity", "hybrid-key")).code).toBe(0);
+			expect((await agx("config", "set", "relays", url())).code).toBe(0);
+			const responder = await agent(true);
+			const server = await client(responder);
+			await server.start({ pollIntervalMs: 200, advertise: true });
+
+			const first = await createTransport(effectiveProfile("default"), loadIdentity("default"));
+			expect((await first.publishMessage(responder.publicKey, { text: "one" })).ok).toBe(true);
+			await first.stop();
+			expect(
+				Object.keys(JSON.parse(readFileSync(hybridSeenPath("default"), "utf8")).peers),
+			).toEqual([responder.publicKey]);
+
+			// The card is gone and the 10-minute card cache has run out.
+			relay.clear();
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+			const before = sealsTo(responder).length;
+			const second = await createTransport(effectiveProfile("default"), loadIdentity("default"));
+			const res = await second.publishMessage(responder.publicKey, { text: "two" });
+			await second.stop();
+			expect(res).toMatchObject({ ok: false, code: "no_common_encryption" });
+			expect(sealsTo(responder).length).toBe(before);
+		} finally {
+			box.restore();
+		}
 	}, 30_000);
 });

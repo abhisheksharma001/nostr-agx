@@ -3,8 +3,9 @@ import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { mlKemPublicKeyFromSecretKey } from "@nostr-agx/nostr";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadIdentity } from "../lib/identity.js";
-import { mlKemKeyPath } from "../lib/paths.js";
+import { bytesToHex, generateKeypair } from "@nostr-agx/nostr";
+import { loadIdentity, MLKEM_RETIRED_KEEP_SEC, MLKEM_RETIRED_MAX } from "../lib/identity.js";
+import { identityPath as identityPathFor, mlKemKeyPath } from "../lib/paths.js";
 import { agx, jsonDocuments, sandbox } from "../test/helpers.js";
 
 // NOS-31 part B: an agent opts in to the hybrid post-quantum scheme
@@ -129,5 +130,96 @@ describe("agx identity hybrid-key", () => {
 		await agx("identity", "hybrid-key");
 		writeFileSync(mlKemKeyPath("default"), JSON.stringify({ version: 1 }), { mode: 0o600 });
 		expect(() => loadIdentity("default")).toThrow(/not a valid agx ML-KEM key file/);
+	});
+});
+
+function keyFile(): {
+	secretKey: string;
+	retired?: { secretKey: string; retiredAt: string }[];
+	[k: string]: unknown;
+} {
+	return JSON.parse(readFileSync(mlKemKeyPath("default"), "utf8"));
+}
+
+function publicKeyHash(): string {
+	const key = loadIdentity("default").mlKemSecretKey as Uint8Array;
+	return createHash("sha256").update(mlKemPublicKeyFromSecretKey(key)).digest("hex");
+}
+
+describe("fix round 1 (review m4): the ML-KEM key's life", () => {
+	it("--force keeps the old key as a retired key, so messages sealed to it still open", async () => {
+		await agx("identity", "hybrid-key");
+		const old = storedSecretBase64();
+		expect((await agx("identity", "hybrid-key", "--force")).code).toBe(0);
+		expect(keyFile().retired?.map((r) => r.secretKey)).toEqual([old]);
+		const identity = loadIdentity("default");
+		expect(identity.mlKemRetiredSecretKeys?.map((k) => Buffer.from(k).toString("base64"))).toEqual([old]);
+	});
+
+	it("keeps at most 3 retired keys, newest first", async () => {
+		await agx("identity", "hybrid-key");
+		const replaced: string[] = [];
+		for (let i = 0; i < 5; i++) {
+			replaced.unshift(storedSecretBase64());
+			await agx("identity", "hybrid-key", "--force");
+		}
+		expect(MLKEM_RETIRED_MAX).toBe(3);
+		expect(keyFile().retired?.map((r) => r.secretKey)).toEqual(replaced.slice(0, 3));
+	});
+
+	it("stops using a retired key once every wrap sealed to it has expired", async () => {
+		await agx("identity", "hybrid-key");
+		await agx("identity", "hybrid-key", "--force");
+		const file = keyFile();
+		const old = new Date(Date.now() - (MLKEM_RETIRED_KEEP_SEC + 60) * 1000).toISOString();
+		writeFileSync(
+			mlKemKeyPath("default"),
+			JSON.stringify({ ...file, retired: file.retired?.map((r) => ({ ...r, retiredAt: old })) }),
+			{ mode: 0o600 },
+		);
+		expect(loadIdentity("default").mlKemRetiredSecretKeys ?? []).toEqual([]);
+		expect(MLKEM_RETIRED_KEEP_SEC).toBe(31 * 24 * 60 * 60);
+	});
+
+	it("refuses a retired key that fails the FIPS 203 check", async () => {
+		await agx("identity", "hybrid-key");
+		await agx("identity", "hybrid-key", "--force");
+		const file = keyFile();
+		const bytes = Buffer.from(file.retired?.[0]?.secretKey ?? "", "base64");
+		bytes[2340] ^= 1;
+		const retired = [{ ...file.retired?.[0], secretKey: bytes.toString("base64") }];
+		writeFileSync(mlKemKeyPath("default"), JSON.stringify({ ...file, retired }), { mode: 0o600 });
+		expect(() => loadIdentity("default")).toThrow(/not a valid agx ML-KEM key file/);
+	});
+
+	it("gives a new identity a new ML-KEM key (identity new --force), keeping none of the old", async () => {
+		await agx("identity", "hybrid-key");
+		const before = publicKeyHash();
+		const run = await agx("identity", "new", "--force");
+		expect(run.code).toBe(0);
+		expect(run.stdout).toMatch(/ML-KEM/);
+		expect(publicKeyHash()).not.toBe(before);
+		expect(keyFile().retired ?? []).toEqual([]);
+	});
+
+	it("does the same on identity import --force with another key", async () => {
+		await agx("identity", "hybrid-key");
+		const before = publicKeyHash();
+		const other = bytesToHex(generateKeypair().secretKey);
+		expect((await agx("identity", "import", other, "--force")).code).toBe(0);
+		expect(publicKeyHash()).not.toBe(before);
+	});
+
+	it("keeps the ML-KEM key when the same identity is imported again", async () => {
+		const own = JSON.parse(readFileSync(identityPathFor("default"), "utf8")).secretKeyHex as string;
+		await agx("identity", "hybrid-key");
+		const before = publicKeyHash();
+		expect((await agx("identity", "import", own, "--force")).code).toBe(0);
+		expect(publicKeyHash()).toBe(before);
+	});
+
+	it("leaves a profile without an ML-KEM key without one after identity new --force", async () => {
+		expect((await agx("identity", "new", "--force")).code).toBe(0);
+		expect(loadIdentity("default").mlKemSecretKey).toBeUndefined();
 	});
 });

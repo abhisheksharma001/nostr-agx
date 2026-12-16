@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agx, sandbox } from "../test/helpers.js";
 import { effectiveProfile } from "./config.js";
 import { loadIdentity } from "./identity.js";
+import { hybridSeenPath } from "./paths.js";
 import { createTransport } from "./transport.js";
 
 // NOS-31 part B: every transport the CLI makes for a profile turns hybrid on
@@ -40,5 +42,23 @@ describe("createTransport and the profile's ML-KEM key", () => {
 		expect((await agx("identity", "hybrid-key")).code).toBe(0);
 		const key = loadIdentity("default").mlKemSecretKey;
 		expect((await configFor()).mlKem?.secretKey).toEqual(key);
+	});
+
+	it("hands over the retired keys and the profile's sighting file (review m4, M1)", async () => {
+		await agx("identity", "hybrid-key");
+		await agx("identity", "hybrid-key", "--force");
+		const identity = loadIdentity("default");
+		const config = (await configFor()) as {
+			mlKem?: {
+				retiredSecretKeys?: Uint8Array[];
+				seenStore?: { record(peer: string, t: number): boolean };
+			};
+		};
+		expect(config.mlKem?.retiredSecretKeys).toEqual(identity.mlKemRetiredSecretKeys);
+		expect(config.mlKem?.retiredSecretKeys).toHaveLength(1);
+		config.mlKem?.seenStore?.record("d".repeat(64), 42);
+		expect(JSON.parse(readFileSync(hybridSeenPath("default"), "utf8")).peers).toEqual({
+			["d".repeat(64)]: 42,
+		});
 	});
 });
