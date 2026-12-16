@@ -109,6 +109,22 @@ describe("agx identity hybrid-key", () => {
 		expect(leaks(message, broken)).toBe(false);
 	});
 
+	it("refuses a key not written in standard base64", async () => {
+		await agx("identity", "hybrid-key");
+		const path = mlKemKeyPath("default");
+		const file = JSON.parse(readFileSync(path, "utf8"));
+		// Same bytes in the URL-safe alphabet: Node would decode it, agx does not
+		// accept a second spelling of the key.
+		let secretKey = file.secretKey as string;
+		while (!/[+/]/.test(secretKey)) {
+			await agx("identity", "hybrid-key", "--force");
+			secretKey = JSON.parse(readFileSync(path, "utf8")).secretKey;
+		}
+		const urlSafe = secretKey.replace(/\+/g, "-").replace(/\//g, "_");
+		writeFileSync(path, JSON.stringify({ ...file, secretKey: urlSafe }), { mode: 0o600 });
+		expect(() => loadIdentity("default")).toThrow(/not a valid agx ML-KEM key file/);
+	});
+
 	it("refuses a key file that is not the expected shape", async () => {
 		await agx("identity", "hybrid-key");
 		writeFileSync(mlKemKeyPath("default"), JSON.stringify({ version: 1 }), { mode: 0o600 });

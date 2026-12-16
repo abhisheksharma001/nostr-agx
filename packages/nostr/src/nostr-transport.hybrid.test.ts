@@ -182,6 +182,19 @@ describe("an agent with hybrid on", () => {
 		).rejects.toThrow(/ML-KEM/);
 	});
 
+	it("checks a retired ML-KEM key as well, before anything starts", async () => {
+		const { signer } = countingSigner();
+		const broken = ourKem.secretKey.slice();
+		broken[2340] ^= 1;
+		await expect(
+			NostrTransport.create({
+				signer,
+				relays: ["wss://ours.example"],
+				mlKem: { secretKey: ourKem.secretKey, retiredSecretKeys: [broken] },
+			}),
+		).rejects.toThrow(/ML-KEM/);
+	});
+
 	it("advertises hybrid first, with the public half of its key", async () => {
 		const { transport } = await setup({ hybrid: true });
 		await transport.advertise(["x.y"]);
