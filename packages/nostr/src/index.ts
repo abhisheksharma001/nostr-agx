@@ -49,13 +49,20 @@ export {
 	MLKEM768_CIPHERTEXT_BYTES,
 	MLKEM768_PUBLIC_KEY_BYTES,
 	MLKEM768_SECRET_KEY_BYTES,
+	isValidMlKem768PublicKey,
+	MLKEM_KEY_TAG,
 	mlKemPublicKeyFromSecretKey,
+	mlKemPublicKeyToBase64,
+	parseMlKemPublicKeyBase64,
 } from "./hybrid";
 export {
 	createMemoryHybridSeenStore,
+	dropOldestKeys,
 	HYBRID_INBOUND_SEEN_MAX,
+	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
+	type LearnedKey,
 	isSightingTime,
 } from "./hybrid-seen";
 export * from "./ids";

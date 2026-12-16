@@ -41,16 +41,21 @@ import {
 import { mlKemPublicKeyFromSecretKey } from "./hybrid";
 import {
 	createMemoryHybridSeenStore,
+	createRecentKeys,
 	createRecentSightings,
 	HYBRID_INBOUND_SEEN_MAX,
+	HYBRID_SEEN_MAX_KEYS,
 	HYBRID_SEEN_MAX_PEERS,
 	type HybridSeenStore,
+	type LearnedKey,
+	type RecentKeys,
 	type RecentSightings,
 } from "./hybrid-seen";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
 	exchangeMessagePlaintextBytes,
+	MLKEM_KEY_TAG_BYTES,
 	INTEROP_MAX_EVENT_BYTES,
 	INTEROP_MAX_PLAINTEXT_BYTES,
 	isIgnorableReceiptRumor,
@@ -213,17 +218,28 @@ function defaultSeenStore(ourPubkey: string): HybridSeenStore {
  *    when we send (or reply) to that peer.
  *  - `saved`: an in-process copy of every sighting written to the store, so a
  *    failed write still protects this process.
+ *  - `inboundKeys` / `savedKeys`: the same two, for the ML-KEM keys peers
+ *    carry in their hybrid messages (review N1).
  * Module-scoped, so a host that receives on one transport and replies on
  * another (same identity) is covered.
  */
-const memorySightings = new Map<string, { inbound: RecentSightings; saved: RecentSightings }>();
+interface MemorySightings {
+	inbound: RecentSightings;
+	saved: RecentSightings;
+	inboundKeys: RecentKeys;
+	savedKeys: RecentKeys;
+}
 
-function sightingsFor(ourPubkey: string) {
+const memorySightings = new Map<string, MemorySightings>();
+
+function sightingsFor(ourPubkey: string): MemorySightings {
 	let entry = memorySightings.get(ourPubkey);
 	if (!entry) {
 		entry = {
 			inbound: createRecentSightings(HYBRID_INBOUND_SEEN_MAX),
 			saved: createRecentSightings(HYBRID_SEEN_MAX_PEERS),
+			inboundKeys: createRecentKeys(HYBRID_INBOUND_SEEN_MAX),
+			savedKeys: createRecentKeys(HYBRID_SEEN_MAX_KEYS),
 		};
 		memorySightings.set(ourPubkey, entry);
 	}
@@ -280,7 +296,7 @@ export class NostrTransport implements AgxTransport {
 	/** Which peers were seen using hybrid (unused when hybrid is off). */
 	private readonly hybridSeen: HybridSeenStore;
 	/** In-memory sightings for our identity (see {@link sightingsFor}). */
-	private readonly memorySeen: { inbound: RecentSightings; saved: RecentSightings };
+	private readonly memorySeen: MemorySightings;
 	/** Warned once that the sighting store is full. */
 	private warnedSeenFull = false;
 	/** The public half of the current key, for the Agent Card. */
@@ -542,17 +558,29 @@ export class NostrTransport implements AgxTransport {
 		recipient: string,
 	): Promise<{ scheme: string; recipientMlKemPublicKey?: Uint8Array }> {
 		const view = (await this.cachedPeerLookup(recipient)).encryption;
-		const scheme = chooseEncryption(view?.schemes, this.encryption);
 		if (this.#mlKemSecretKeys.length === 0) {
-			return { scheme };
+			return { scheme: chooseEncryption(view?.schemes, this.encryption) };
 		}
-		const key = view?.mlKem768PublicKey ?? undefined;
-		// We are sending to this peer: an inbound sighting of it is now worth
-		// saving (review N2).
+		// We are sending to this peer: an inbound sighting of it, and the key
+		// its message carried, are now worth saving (review N2, N1).
 		const inboundAt = this.memorySeen.inbound.get(recipient);
 		if (inboundAt !== undefined) {
 			this.recordSighting(recipient, inboundAt);
 		}
+		const inboundKey = this.memorySeen.inboundKeys.get(recipient);
+		if (inboundKey !== undefined) {
+			this.saveKey(recipient, inboundKey);
+		}
+		// Review N1: the peer's own newest signed word decides. A hybrid message
+		// carrying its key that is newer than its card (or with no card) is
+		// answered by hybrid to that key; a card at least as new governs below,
+		// including one that withdrew hybrid.
+		const learned = this.learnedKey(recipient);
+		if (learned && (!view || learned.at > view.createdAt)) {
+			return { scheme: HYBRID_ENCRYPTION, recipientMlKemPublicKey: learned.key };
+		}
+		const scheme = chooseEncryption(view?.schemes, this.encryption);
+		const key = view?.mlKem768PublicKey ?? undefined;
 		if (scheme === HYBRID_ENCRYPTION) {
 			// Only a well-formed key counts (right length, canonical base64): with
 			// none the seal is refused anyway. FIPS 203's modulus check runs when
@@ -603,6 +631,8 @@ export class NostrTransport implements AgxTransport {
 	private forgetSighting(peer: string, newerThan: number): void {
 		this.memorySeen.saved.forget(peer, newerThan);
 		this.memorySeen.inbound.forget(peer, newerThan);
+		this.memorySeen.savedKeys.forget(peer, newerThan);
+		this.memorySeen.inboundKeys.forget(peer, newerThan);
 		try {
 			this.hybridSeen.forget(peer, newerThan);
 		} catch (err) {
@@ -613,10 +643,64 @@ export class NostrTransport implements AgxTransport {
 		}
 	}
 
-	/** Note a hybrid seal from `peer` that this agent opened. Kept in memory
-	 * only (review N2); the rumor's time is clamped to now. */
-	private noteInboundSighting(peer: string, rumorCreatedAt: number): void {
-		this.memorySeen.inbound.record(peer, Math.min(rumorCreatedAt, nowSec()));
+	/** Note a hybrid seal from `peer` that this agent opened, and the ML-KEM
+	 * key its rumor carried. Kept in memory only (review N2); the rumor's time
+	 * is clamped to now. A key that failed the checks is ignored and logged. */
+	private noteInboundSighting(
+		peer: string,
+		rumorCreatedAt: number,
+		senderMlKemPublicKey?: Uint8Array | null,
+	): void {
+		const at = Math.min(rumorCreatedAt, nowSec());
+		this.memorySeen.inbound.record(peer, at);
+		if (senderMlKemPublicKey) {
+			this.memorySeen.inboundKeys.record(peer, senderMlKemPublicKey, at);
+		} else if (senderMlKemPublicKey === null) {
+			this.logger?.warn?.(
+				"AGX: ignored an invalid ML-KEM key in a hybrid message; the message is kept",
+				{ peer },
+			);
+		}
+	}
+
+	/** The newest key `peer` sent in a hybrid message: from memory or the
+	 * store. A store that cannot be read is logged and counts as no key (the
+	 * downgrade check still reads the store, and refuses on that). */
+	private learnedKey(peer: string): LearnedKey | undefined {
+		let stored: LearnedKey | undefined;
+		try {
+			stored = this.hybridSeen.getKey?.(peer);
+		} catch (err) {
+			this.logger?.warn?.(
+				"AGX: could not read the ML-KEM keys learned from peers",
+				{ peer, error: err instanceof Error ? err.message : String(err) },
+			);
+		}
+		let newest: LearnedKey | undefined;
+		for (const k of [
+			stored,
+			this.memorySeen.savedKeys.get(peer),
+			this.memorySeen.inboundKeys.get(peer),
+		]) {
+			if (k && (!newest || k.at > newest.at)) {
+				newest = k;
+			}
+		}
+		return newest;
+	}
+
+	/** Save a key learned from `peer`'s message (we are sending to it), with an
+	 * in-process copy first, like a sighting. A failing store is logged. */
+	private saveKey(peer: string, learned: LearnedKey): void {
+		this.memorySeen.savedKeys.record(peer, learned.key, learned.at);
+		try {
+			this.hybridSeen.recordKey?.(peer, learned.key, learned.at);
+		} catch (err) {
+			this.logger?.warn?.(
+				"AGX: could not save the ML-KEM key learned from a peer",
+				{ peer, error: err instanceof Error ? err.message : String(err) },
+			);
+		}
 	}
 
 	/**
@@ -778,10 +862,15 @@ export class NostrTransport implements AgxTransport {
 				rejected: [],
 			};
 		}
+		// With hybrid on, a hybrid rumor also carries our ML-KEM key (review N1).
+		// The scheme is not chosen yet, so the tag is counted for every send:
+		// one bound that holds whatever is chosen.
+		const mlKemKeyTag = this.#mlKemSecretKeys.length > 0;
 		const plaintextBytes = exchangeMessagePlaintextBytes(message.text, {
 			contentType: message.contentType,
 			subject: message.subject ?? null,
 			evidence: message.evidence,
+			mlKemKeyTag,
 		});
 		if (this.worstCaseEventBytes(plaintextBytes) > INTEROP_MAX_EVENT_BYTES) {
 			// The SAME measurement the guard rejected on, so the explanation and
@@ -795,8 +884,11 @@ export class NostrTransport implements AgxTransport {
 					exchangeMessagePlaintextBytes(message.text, {
 						contentType: message.contentType,
 						subject: message.subject ?? null,
+						mlKemKeyTag,
 					})
 				: 0;
+			// The key tag is a fixed cost too, like the evidence.
+			const fixedBytes = evidenceBytes + (mlKemKeyTag ? MLKEM_KEY_TAG_BYTES : 0);
 			// NAME A CHARACTER TARGET, because bytes are not actionable by the
 			// caller. `MAX_BODY` is advertised verbatim in the tool schema the
 			// model reads (intrinsic-skills/skills/external-messaging.ts), but
@@ -810,8 +902,8 @@ export class NostrTransport implements AgxTransport {
 			// the length by how far over we are gives a usable target.
 			const suggestedChars = Math.floor(
 				message.text.length *
-					((INTEROP_MAX_PLAINTEXT_BYTES - evidenceBytes) /
-						(bytes - evidenceBytes)),
+					((INTEROP_MAX_PLAINTEXT_BYTES - fixedBytes) /
+						(bytes - fixedBytes)),
 			);
 			let advice = `Shorten the body to roughly ${suggestedChars} characters or fewer`;
 			if (evidenceBytes > 0) {
@@ -891,6 +983,7 @@ export class NostrTransport implements AgxTransport {
 				nowSec: sentAt,
 				encryption: negotiated.scheme,
 				recipientMlKemPublicKey: negotiated.recipientMlKemPublicKey,
+				senderMlKemPublicKey: this.mlKemPublicKey,
 			});
 			event = signed.event;
 			rumorId = signed.rumorId;
@@ -1091,7 +1184,11 @@ export class NostrTransport implements AgxTransport {
 			return false;
 		}
 		return (
-			this.worstCaseEventBytes(exchangeMessagePlaintextBytes(text)) <=
+			this.worstCaseEventBytes(
+				exchangeMessagePlaintextBytes(text, {
+					mlKemKeyTag: this.#mlKemSecretKeys.length > 0,
+				}),
+			) <=
 			INTEROP_MAX_EVENT_BYTES
 		);
 	}
@@ -1131,6 +1228,7 @@ export class NostrTransport implements AgxTransport {
 				nowSec: sentAt,
 				encryption: negotiated.scheme,
 				recipientMlKemPublicKey: negotiated.recipientMlKemPublicKey,
+				senderMlKemPublicKey: this.mlKemPublicKey,
 			}));
 		} catch (err) {
 			if (err instanceof AgxNoCommonEncryptionError) {
@@ -1240,7 +1338,11 @@ export class NostrTransport implements AgxTransport {
 			if (unwrapped.scheme === HYBRID_ENCRYPTION) {
 				// A seal it opened proves the sender uses hybrid: replies and
 				// results to it refuse nip44 like any peer seen with hybrid.
-				this.noteInboundSighting(unwrapped.from, unwrapped.rumor.created_at);
+				this.noteInboundSighting(
+					unwrapped.from,
+					unwrapped.rumor.created_at,
+					unwrapped.senderMlKemPublicKey,
+				);
 			}
 			// A receipt with a status a newer peer added: ignored, by the spec,
 			// rather than counted and warned about as malformed. Recorded as seen
@@ -1446,8 +1548,8 @@ export class NostrTransport implements AgxTransport {
 		const subscriptions = await listenEvents(this.signer, this.relays, {
 			pubkey: this.publicKey,
 			mlKemSecretKeys: this.#mlKemSecretKeys,
-			onHybridOpened: (from, rumorCreatedAt) =>
-				this.noteInboundSighting(from, rumorCreatedAt),
+			onHybridOpened: (from, rumorCreatedAt, senderMlKemPublicKey) =>
+				this.noteInboundSighting(from, rumorCreatedAt, senderMlKemPublicKey),
 			logger: this.logger,
 			ws: this.ws,
 			isKnown: async (transportIds) => {

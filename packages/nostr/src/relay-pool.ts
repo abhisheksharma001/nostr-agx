@@ -925,9 +925,15 @@ export async function listenEvents(
 		ws?: WebSocketImpl;
 		/** This agent's ML-KEM-768 keys, to open `nip44+mlkem768` seals. */
 		mlKemSecretKeys?: readonly Uint8Array[];
-		/** Told the sender and the rumor's `created_at` of every hybrid seal
-		 * opened here, so the host can record that the sender uses hybrid. */
-		onHybridOpened?: (from: string, rumorCreatedAt: number) => void;
+		/** Told the sender, the rumor's `created_at` and the sender's ML-KEM key
+		 * from the rumor (see `UnwrappedRumor.senderMlKemPublicKey`) of every
+		 * hybrid seal opened here, so the host can record that the sender uses
+		 * hybrid and how to answer it. */
+		onHybridOpened?: (
+			from: string,
+			rumorCreatedAt: number,
+			senderMlKemPublicKey: Uint8Array | null | undefined,
+		) => void;
 	},
 	callback: (
 		data: AgxIncomingMessage | AgxIncomingReceipt,
@@ -1047,7 +1053,11 @@ export async function listenEvents(
 						}
 						const unwrapped = outcome.unwrapped;
 						if (unwrapped.scheme === HYBRID_ENCRYPTION) {
-							params.onHybridOpened?.(unwrapped.from, unwrapped.rumor.created_at);
+							params.onHybridOpened?.(
+								unwrapped.from,
+								unwrapped.rumor.created_at,
+								unwrapped.senderMlKemPublicKey,
+							);
 						}
 
 						// A receipt with a status a newer peer added: ignored, by the spec,

@@ -78,6 +78,59 @@ const DK_EK_START = 1152;
  * (28 + 1 + 1452 + 1 = 1,482). All ASCII, so characters are bytes. */
 export const HYBRID_PREFIX_BYTES = PREFIX.length + CT_BASE64_CHARS + 1;
 
+/**
+ * The rumor tag a hybrid sender carries its own ML-KEM-768 encapsulation key
+ * in: `["agx-mlkem768", <canonical padded base64 of the 1,184-byte ek>]`. Only
+ * in rumors sealed with `nip44+mlkem768`, so the key is encrypted and bound to
+ * the seal's verified signer (NOS-31 review N1).
+ */
+export const MLKEM_KEY_TAG = "agx-mlkem768";
+
+/** base64 (RFC 4648, padded) length of a 1,184-byte ML-KEM-768 ek. */
+const EK_BASE64_CHARS = 4 * Math.ceil(MLKEM768_PUBLIC_KEY_BYTES / 3);
+
+/** FIPS 203 Table 2: q, the ML-KEM modulus. */
+const MLKEM_Q = 3329;
+
+/**
+ * FIPS 203 section 7.2, the encapsulation key check: the type check (exactly
+ * 1,184 bytes) and the modulus check (ByteEncode12(ByteDecode12(ek[0:1152]))
+ * == ek[0:1152], that is: every 12-bit coefficient is below q).
+ */
+export function isValidMlKem768PublicKey(ek: unknown): ek is Uint8Array {
+	if (!(ek instanceof Uint8Array) || ek.length !== MLKEM768_PUBLIC_KEY_BYTES) {
+		return false;
+	}
+	for (let i = 0; i < DK_EK_START; i += 3) {
+		const b0 = ek[i] as number;
+		const b1 = ek[i + 1] as number;
+		const b2 = ek[i + 2] as number;
+		if ((b0 | ((b1 & 0x0f) << 8)) >= MLKEM_Q || ((b1 >> 4) | (b2 << 4)) >= MLKEM_Q) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/** The canonical padded base64 of an ek, as carried in {@link MLKEM_KEY_TAG}. */
+export function mlKemPublicKeyToBase64(ek: Uint8Array): string {
+	return bytesToBase64(ek);
+}
+
+/**
+ * A peer's ML-KEM-768 ek from its text form, or null. The same rules as a
+ * card's key, plus the section 7.2 check up front so an invalid key is never
+ * kept: the length is checked before anything is decoded, then canonical
+ * padded base64 of exactly 1,184 bytes, then {@link isValidMlKem768PublicKey}.
+ */
+export function parseMlKemPublicKeyBase64(text: unknown): Uint8Array | null {
+	if (typeof text !== "string" || text.length !== EK_BASE64_CHARS) {
+		return null;
+	}
+	const ek = base64ToBytes(text, MLKEM768_PUBLIC_KEY_BYTES);
+	return ek && isValidMlKem768PublicKey(ek) ? ek : null;
+}
+
 /** The family every AGX hybrid seal starts with, whatever its version. */
 const HYBRID_FAMILY = "agx-hybrid-";
 

@@ -14,7 +14,9 @@ import { AgxNoCommonEncryptionError, HYBRID_ENCRYPTION } from "./encryption";
 import {
 	AgxHybridInputError,
 	isHybridPayload,
+	MLKEM_KEY_TAG,
 	openInner,
+	parseMlKemPublicKeyBase64,
 	sealInner,
 } from "./hybrid";
 import { GIFT_WRAP_KIND, SEAL_KIND } from "./kinds";
@@ -340,6 +342,21 @@ export interface UnwrappedRumor {
 	/** How the seal was sealed. A `nip44+mlkem768` seal that opened proves the
 	 * sender uses hybrid (the host records it for the no-downgrade rule). */
 	scheme: "nip44" | typeof HYBRID_ENCRYPTION;
+	/** The sender's ML-KEM-768 key from the rumor's {@link MLKEM_KEY_TAG}, read
+	 * only from a `nip44+mlkem768` seal (NOS-31 review N1). Undefined: no tag,
+	 * or a `nip44` seal. Null: a tag that failed the key checks, or more than
+	 * one (ignored; the rumor is still delivered). */
+	senderMlKemPublicKey?: Uint8Array | null;
+}
+
+/** The key a hybrid rumor carries for its sender (see
+ * {@link UnwrappedRumor.senderMlKemPublicKey}). */
+function senderKeyFromTags(tags: string[][]): Uint8Array | null | undefined {
+	const found = tags.filter((t) => t[0] === MLKEM_KEY_TAG);
+	if (found.length === 0) {
+		return undefined;
+	}
+	return found.length === 1 ? parseMlKemPublicKeyBase64(found[0]?.[1]) : null;
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -485,6 +502,8 @@ export async function unwrapRumorDetailed(params: {
 				wrapId: event.id,
 				wrapCreatedAt: event.created_at,
 				scheme: hybrid ? HYBRID_ENCRYPTION : "nip44",
+				// Only after every check above: the rumor is the seal signer's own.
+				...(hybrid ? { senderMlKemPublicKey: senderKeyFromTags(rumor.tags) } : {}),
 			},
 		};
 	} catch (err) {

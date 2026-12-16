@@ -19,7 +19,12 @@ import {
 	wrapRumor,
 } from "./giftwrap";
 import { HYBRID_ENCRYPTION } from "./encryption";
-import { HYBRID_PREFIX_BYTES } from "./hybrid";
+import {
+	HYBRID_PREFIX_BYTES,
+	MLKEM_KEY_TAG,
+	MLKEM768_PUBLIC_KEY_BYTES,
+	mlKemPublicKeyToBase64,
+} from "./hybrid";
 import { randomId } from "./ids";
 import { CARD_KIND, DELETION_KIND, MESSAGE_KIND, RECEIPT_KIND } from "./kinds";
 import type { AgxSigner } from "./signer";
@@ -94,6 +99,9 @@ export function exchangeMessagePlaintextBytes(
 		subject?: string | null;
 		/** Counted as it will be signed: the same builder runs. */
 		evidence?: ExchangeEvidence;
+		/** Count the sender's ML-KEM key tag a hybrid rumor carries
+		 * ({@link MLKEM_KEY_TAG_BYTES}). */
+		mlKemKeyTag?: boolean;
 	},
 ): number {
 	// 200 = the wire schema's max for messageId/contextId; a 200-char subject is
@@ -110,7 +118,31 @@ export function exchangeMessagePlaintextBytes(
 	return rumorBytes(JSON.stringify(payload), [
 		["p", HEX64_MAX],
 		["content-type", "x".repeat(MAX_CONTENT_TYPE)],
+		...(opts?.mlKemKeyTag ? [MLKEM_KEY_TAG_SKELETON] : []),
 	]);
+}
+
+/** A maximal {@link MLKEM_KEY_TAG} tag, for sizing (base64 of 1,184 bytes is
+ * always 1,580 characters). */
+const MLKEM_KEY_TAG_SKELETON = [
+	MLKEM_KEY_TAG,
+	"A".repeat(4 * Math.ceil(MLKEM768_PUBLIC_KEY_BYTES / 3)),
+];
+
+/** What the sender's key tag adds to a rumor's JSON: 1,600 bytes (a comma
+ * and `["agx-mlkem768","<1,580 characters>"]`). It counts inside the same
+ * 28,672-byte rumor bound, so with hybrid on the room left for the body is
+ * that much smaller. Measured, not counted by hand. */
+export const MLKEM_KEY_TAG_BYTES =
+	rumorBytes("", [["p", HEX64_MAX], MLKEM_KEY_TAG_SKELETON]) -
+	rumorBytes("", [["p", HEX64_MAX]]);
+
+/** The rumor tag carrying the sender's own ML-KEM key, for a hybrid seal only:
+ * a `nip44` rumor never says the sender holds a key. */
+function senderKeyTags(encryption: string | undefined, key: Uint8Array | undefined): string[][] {
+	return encryption === HYBRID_ENCRYPTION && key
+		? [[MLKEM_KEY_TAG, mlKemPublicKeyToBase64(key)]]
+		: [];
 }
 
 /** Serialized size of a rumor carrying `content` and `tags`, with maximal
@@ -346,6 +378,10 @@ export async function signMessageEvent(params: {
 	encryption?: string;
 	/** The recipient's ML-KEM-768 key, for `nip44+mlkem768` (see `wrapRumor`). */
 	recipientMlKemPublicKey?: Uint8Array;
+	/** Our own ML-KEM-768 key, carried in the rumor ({@link MLKEM_KEY_TAG})
+	 * when the seal is `nip44+mlkem768`, so the peer can answer by hybrid
+	 * without our card. Ignored for any other scheme. */
+	senderMlKemPublicKey?: Uint8Array;
 }): Promise<WrappedAgxEvent & { payload: ExchangePayload }> {
 	const payload = buildExchangePayload({
 		text: params.text,
@@ -365,6 +401,7 @@ export async function signMessageEvent(params: {
 		tags: [
 			["p", params.recipientPubkey],
 			["content-type", payload.contentType],
+			...senderKeyTags(params.encryption, params.senderMlKemPublicKey),
 		],
 		content: JSON.stringify(payload),
 		nowSec: params.nowSec,
@@ -402,6 +439,8 @@ export async function signReceiptEvent(params: {
 	encryption?: string;
 	/** The recipient's ML-KEM-768 key, for `nip44+mlkem768`. */
 	recipientMlKemPublicKey?: Uint8Array;
+	/** Our own ML-KEM-768 key, as for a message. */
+	senderMlKemPublicKey?: Uint8Array;
 }): Promise<WrappedAgxEvent> {
 	const payload = buildReceiptPayload({
 		refEventId: params.refEventId,
@@ -415,6 +454,7 @@ export async function signReceiptEvent(params: {
 		tags: [
 			["p", params.recipientPubkey],
 			["e", params.refEventId],
+			...senderKeyTags(params.encryption, params.senderMlKemPublicKey),
 		],
 		content: JSON.stringify(payload),
 		nowSec: params.nowSec,
