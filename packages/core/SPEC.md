@@ -236,7 +236,10 @@ Limits of this rule:
   the store's key cap is reached (reference 1,000, oldest first), and a later reply then needs the
   card again. Dropping a key is never a downgrade: the sighting stays.
 - A sender with hybrid on asks the peer's own relays for a card only when its own relays have none,
-  and only up to 3 of the peer's write relays (the first 3 it lists). So a card on a later relay is
+  and only up to 3 of the peer's write relays (the first 3 it lists, taken after the reference
+  limits on a relay list: the first 20 distinct `r` tags, then the first 10 of those that pass the
+  public `wss://` check, read-only relays counted among them, so a peer that lists 10 read-only
+  relays first leaves no write relay to ask). So a card on a later relay is
   not found, and a card on the sender's relays that is older, or lists no hybrid, hides a newer one
   that sits only on the peer's relays. A party that controls every relay asked (the sender's, and the
   peer's write relays), or that keeps the peer's relay list off the sender's relays so there is
