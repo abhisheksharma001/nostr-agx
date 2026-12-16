@@ -205,20 +205,22 @@ Limits of this rule:
   still holds that token; a lock older than 10 s (its holder died, or stalled that long) is taken
   over by renaming it aside and checking it is the one seen. A holder that stalls past 10 s can then
   overlap with the next writer, and one of the two writes may be lost (never torn: each write renames
-  a whole file). To catch that, the write of a sighting makes two checks and has two tries, each under
-  a lock of its own. Just before its rename it checks that the lock file still holds its own token; if
-  another writer took the lock over, its file is stale (it read before that writer wrote), so it is not
-  renamed, and the next try reads again, merges and writes. After its rename, still holding the lock,
-  it reads the file again and checks that the sighting is there (the same or a newer time; a sighting
-  is never weakened); if another writer's file replaced it, the next try merges and writes again. If
-  the second try fails a check too, the sighting is not saved (it is logged and kept in memory), as
+  a whole file). To catch that, every write of the file (a sighting, a learned key, a forget) has two
+  tries, each under a lock of its own, and checks just before its rename that the lock file still
+  holds its own token. If another writer took the lock over, its file is stale (it read before that
+  writer wrote, so it can be missing a newer sighting that writer saved), so it is not renamed, and
+  the next try reads again, applies its change to what is there now and writes. The write of a
+  sighting also reads the file again after its rename, still holding the lock, and checks that the
+  sighting is there (the same or a newer time; a sighting is never weakened); if another writer's file
+  replaced it, the next try merges and writes again. A key or a forget has no check after the rename.
+  If the second try fails a check too, the write is not saved (it is logged and kept in memory), as
   when the lock times out. What is left: the token check and the rename are two steps, so a writer
-  that takes the lock over and finishes in the gap between them is still overwritten; the re-read
-  cannot see an entry its writer never read, so an overwrite that lands after the re-read is not
-  caught; and two writers can race either check. A sighting lost in any of these ways is saved again
-  on the next card read or send to that peer. Only the write of a sighting has these checks: a key or
-  a forget that wakes up late, after its lock was taken over, still writes its stale file over a
-  newer one.
+  that takes the lock over and finishes in the gap between them is still overwritten, by any of the
+  three writers; the re-read after a sighting's rename cannot see an entry its writer never read, so
+  an overwrite that lands after it is not caught; a key or a forget is not read back after its rename,
+  so an overwrite of its own change is not caught (a lost key means a reply needs the card again; a
+  lost forget leaves the peer protected); and two writers can race any of these checks. A sighting
+  lost in any of these ways is saved again on the next card read or send to that peer.
 - An agent that answers any peer (for example `authorize: "accept-all"`) lets anyone fill the
   answered tier with requests from fresh keys; that pushes out older answered peers (back to
   first-contact protection), never card sightings. A denied request gets no answer and saves nothing;
