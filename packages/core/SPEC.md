@@ -320,7 +320,10 @@ Limits.
   their protection.
 - The ML-KEM key is static: there is no forward secrecy, as with NIP-44 today. Losing the key loses
   every message sealed to it. A replaced key **SHOULD** be kept, for opening only, until every wrap
-  sealed to it has expired (reference CLI: up to 3 replaced keys, each for 31 days). A new Nostr
+  sealed to it has expired (reference CLI: up to 3 replaced keys, each for 31 days). An owner **MAY**
+  destroy a kept key, or the current key, sooner, and then accepts that what was sealed to it can no
+  longer be opened (reference CLI: `agx identity hybrid-key list` names each key by a fingerprint, the
+  first 8 bytes of SHA-256 of its public key, and `revoke` destroys one). A new Nostr
   identity **MUST NOT** advertise the ML-KEM key of an earlier one: the shared key would link them.
 - The wrap's outer layer stays classical, so a future break of secp256k1 shows the sender's identity
   (the seal's signer) and timing, not the content.

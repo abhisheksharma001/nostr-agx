@@ -72,11 +72,14 @@ export interface Identity {
  * seed input, so no code path can rebuild an ML-KEM key from caller bytes.
  * Never derived from the Nostr secret key.
  *
- * Replacing the key (`agx identity hybrid-key --force`) keeps the old one in
- * `retired`, newest first: at most {@link MLKEM_RETIRED_MAX}, each for
+ * Replacing the key (`agx identity hybrid-key rotate`, or `--force`) keeps the
+ * old one in `retired`, newest first: at most {@link MLKEM_RETIRED_MAX}, each for
  * {@link MLKEM_RETIRED_KEEP_SEC} after it was replaced. That is the longest a
  * gift wrap may live (`MAX_EXPIRATION_SEC`), so by then every wrap sealed to
  * it has expired. A retired key only opens; it is never advertised.
+ * `agx identity hybrid-key revoke` destroys a key sooner: one retired key by
+ * fingerprint, or the current key (a new one is made and the old one is not
+ * kept), at the price that what was sealed to it can no longer be opened.
  */
 const KEY_CHARS = 4 * Math.ceil(MLKEM768_SECRET_KEY_BYTES / 3);
 export const MLKEM_RETIRED_MAX = 3;
