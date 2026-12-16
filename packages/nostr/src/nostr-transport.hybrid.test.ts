@@ -381,7 +381,7 @@ describe("polling a hybrid seal", () => {
 		expect(res.discarded).toEqual([wrap.id]);
 		const lines = warn.mock.calls.map((c) => c[0] as string);
 		expect(lines.some((l) => /nip44\+mlkem768/.test(l))).toBe(true);
-		const junkLine = warn.mock.calls.find((c) => /skipped gift wraps/.test(c[0] as string));
+		const junkLine = warn.mock.calls.find((c) => /cannot accept/.test(c[0] as string));
 		expect(junkLine).toBeUndefined();
 	});
 
@@ -393,7 +393,7 @@ describe("polling a hybrid seal", () => {
 		const { transport } = await setup({ hybrid: true, secret, logger: { warn } });
 		const res = await transport.poll({ since: 0 });
 		expect(res.discarded).toEqual([wrap.id]);
-		expect(warn.mock.calls.find((c) => /skipped gift wraps/.test(c[0] as string))?.[1]).toMatchObject({
+		expect(warn.mock.calls.find((c) => /cannot accept/.test(c[0] as string))?.[1]).toMatchObject({
 			undecryptableOrUnverifiable: 1,
 		});
 	});

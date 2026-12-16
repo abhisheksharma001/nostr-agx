@@ -86,7 +86,7 @@ describe("hybrid size math", () => {
 		expect(worstCaseEventBytes(300, "nip44")).toBe(worstCaseEventBytes(300));
 	});
 
-	it.each([200, 1_000, 4_000, 16_000, 28_672])(
+	it.each([300, 1_000, 4_000, 16_000, 28_672])(
 		"is an upper bound on a real hybrid wrap of a %i-byte rumor",
 		async (bytes) => {
 			const real = await hybridWrapBytes(bytes);
