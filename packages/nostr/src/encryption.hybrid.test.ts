@@ -74,3 +74,16 @@ describe("the downgrade refusal", () => {
 		expect(err.message).toMatch(/Nothing was sent/);
 	});
 });
+
+describe("AgxEncryptionRecordUnavailableError (fix round 2, review m-d)", () => {
+	it("is a no-common-encryption refusal in fixed words", async () => {
+		const { AgxEncryptionRecordUnavailableError, AgxNoCommonEncryptionError } = await import(
+			"./encryption"
+		);
+		const err = new AgxEncryptionRecordUnavailableError(["nip44+mlkem768", "nip44"]);
+		expect(err).toBeInstanceOf(AgxNoCommonEncryptionError);
+		expect(err.name).toBe("AgxEncryptionRecordUnavailableError");
+		expect(err.message).toMatch(/nip44\+mlkem768/);
+		expect(err.message).toMatch(/Nothing was sent\.$/);
+	});
+});

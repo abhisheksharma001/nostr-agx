@@ -55,7 +55,11 @@ import { HYBRID_ENCRYPTION } from "./encryption";
 import { signMessageEvent } from "./events";
 import { unwrapRumor } from "./giftwrap";
 import { generateMlKemKeyPair, HYBRID_SCHEME } from "./hybrid";
-import { createMemoryHybridSeenStore, type HybridSeenStore } from "./hybrid-seen";
+import {
+	createMemoryHybridSeenStore,
+	HYBRID_INBOUND_SEEN_MAX,
+	type HybridSeenStore,
+} from "./hybrid-seen";
 import {
 	__resetHybridSeenForTests,
 	__resetPeerRelayCacheForTests,
@@ -542,23 +546,6 @@ describe("fix round 1 (review M2): a peer that sent us hybrid is a peer seen wit
 		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(false);
 	});
 
-	it("logs a store that fails while polling, and still returns the message", async () => {
-		const secret = generateSecretKey();
-		pollInbox.mockResolvedValue({ events: [await hybridFromPeer(secret)], complete: true });
-		const warn = vi.fn();
-		const broken: HybridSeenStore = {
-			get: () => undefined,
-			record: () => {
-				throw new Error("disk full");
-			},
-			forget: () => undefined,
-		};
-		const { transport } = await setup({ hybrid: true, secret, seenStore: broken, logger: { warn } });
-		const res = await transport.poll({ since: 0 });
-		expect(res.messages).toHaveLength(1);
-		expect(warn.mock.calls.some((c) => /could not record/.test(c[0] as string))).toBe(true);
-	});
-
 	it("words the no-key warning without claiming this agent advertised hybrid", async () => {
 		const secret = generateSecretKey();
 		pollInbox.mockResolvedValue({ events: [await hybridFromPeer(secret)], complete: true });
@@ -628,5 +615,157 @@ describe("fix round 1 (review m1, m2): what a card lookup leaves behind", () => 
 		nextWindow();
 		view = legacyCard(1_500);
 		expect((await transport.publishMessage(PEER, { text: "c" })).ok).toBe(false);
+	});
+});
+
+describe("fix round 2 (review N2, m-b, m-c, m-d)", () => {
+	async function hybridFrom(fromSecret: Uint8Array, toSecret: Uint8Array) {
+		const { event } = await signMessageEvent({
+			signer: localSigner(fromSecret),
+			recipientPubkey: getPublicKey(toSecret),
+			text: "pq",
+			nowSec: Math.floor(Date.now() / 1000),
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: ourKem.publicKey,
+		});
+		return event;
+	}
+
+	function spyStore(maxPeers?: number) {
+		const inner = createMemoryHybridSeenStore(maxPeers === undefined ? undefined : { maxPeers });
+		const record = vi.fn((peer: string, t: number) => inner.record(peer, t));
+		const store: HybridSeenStore = { get: (p) => inner.get(p), record, forget: (p, t) => inner.forget(p, t) };
+		return { store, record };
+	}
+
+	it("writes nothing to the store for strangers' hybrid seals, so a flood cannot fill it (review F1)", async () => {
+		const secret = generateSecretKey();
+		const { store, record } = spyStore(3);
+		const strangers = [];
+		for (let i = 0; i < 4; i++) {
+			strangers.push(await hybridFrom(generateSecretKey(), secret));
+		}
+		pollInbox.mockResolvedValue({ events: strangers, complete: true });
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		expect((await transport.poll({ since: 0 })).messages).toHaveLength(4);
+		expect(record).not.toHaveBeenCalled();
+		// A real peer is still recorded, and protected.
+		view = hybridCard(1_000);
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(store.get(PEER)).toBe(1_000);
+		nextWindow();
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
+	});
+
+	it("keeps inbound sightings in a bounded list that drops the oldest", async () => {
+		const { transport } = await setup({ hybrid: true });
+		await transport.start();
+		const opts = listenEvents.mock.calls[0]?.[2] as {
+			onHybridOpened: (from: string, createdAt: number) => void;
+		};
+		const now = Math.floor(Date.now() / 1000);
+		const first = getPublicKey(generateSecretKey());
+		const last = getPublicKey(generateSecretKey());
+		opts.onHybridOpened(first, now);
+		for (let i = 0; i < HYBRID_INBOUND_SEEN_MAX; i++) {
+			opts.onHybridOpened(i.toString(16).padStart(64, "0"), now);
+		}
+		opts.onHybridOpened(last, now);
+		await transport.stop();
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(last, { text: "a" })).ok).toBe(false);
+		// The oldest was dropped: that peer is a first contact again.
+		expect((await transport.publishMessage(first, { text: "b" })).ok).toBe(true);
+		expect(HYBRID_INBOUND_SEEN_MAX).toBe(4_096);
+	});
+
+	it("saves the sighting of a peer it answers, so a later process refuses too", async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore();
+		pollInbox.mockResolvedValue({ events: [await hybridFrom(peerSecret, secret)], complete: true });
+		const first = await setup({ hybrid: true, secret, seenStore: store });
+		await first.transport.poll({ since: 0 });
+		expect(store.get(PEER)).toBeUndefined();
+		view = null;
+		complete = true;
+		expect((await first.transport.publishMessage(PEER, { text: "reply" })).ok).toBe(false);
+		expect(store.get(PEER)).toBeDefined();
+		__resetHybridSeenForTests();
+		const second = await setup({ hybrid: true, secret, seenStore: store });
+		expect((await second.transport.publishMessage(PEER, { text: "again" })).ok).toBe(false);
+	});
+
+	it("still refuses in this process when the store could not save a card sighting (review m-b)", async () => {
+		const warn = vi.fn();
+		const broken: HybridSeenStore = {
+			get: () => undefined,
+			record: () => {
+				throw new Error("disk full");
+			},
+			forget: () => undefined,
+		};
+		view = hybridCard(1_000);
+		const { transport } = await setup({ hybrid: true, seenStore: broken, logger: { warn } });
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		expect(warn.mock.calls.some((c) => /could not record/.test(c[0] as string))).toBe(true);
+		nextWindow();
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
+	});
+
+	it("still refuses a reply after a poll when the store cannot save (review F3)", async () => {
+		const secret = generateSecretKey();
+		const broken: HybridSeenStore = {
+			get: () => undefined,
+			record: () => {
+				throw new Error("disk full");
+			},
+			forget: () => undefined,
+		};
+		pollInbox.mockResolvedValue({ events: [await hybridFrom(peerSecret, secret)], complete: true });
+		const { transport } = await setup({ hybrid: true, secret, seenStore: broken });
+		await transport.poll({ since: 0 });
+		view = null;
+		complete = true;
+		expect((await transport.publishMessage(PEER, { text: "reply" })).ok).toBe(false);
+	});
+
+	it("does not clamp a card's time to our clock (review m-c, F5)", async () => {
+		const now = Math.floor(Date.now() / 1000);
+		view = hybridCard(now + 3_600);
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "a" })).ok).toBe(true);
+		nextWindow();
+		view = legacyCard(now + 1_800);
+		expect((await transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
+	});
+
+	it("turns a store it cannot read into a refusal in fixed words, for messages and receipts (review m-d, F4)", async () => {
+		const warn = vi.fn();
+		const unreadable: HybridSeenStore = {
+			get: () => {
+				throw new Error("corrupt SECRET-ISH detail");
+			},
+			record: () => true,
+			forget: () => undefined,
+		};
+		view = legacyCard(1_000);
+		const { transport } = await setup({ hybrid: true, seenStore: unreadable, logger: { warn } });
+		const res = await transport.publishMessage(PEER, { text: "x" });
+		expect(res).toMatchObject({ ok: false, total: 0, code: "no_common_encryption" });
+		expect(res.errors.join(" ")).not.toMatch(/SECRET-ISH/);
+		expect(res.errors.join(" ")).toMatch(/nip44\+mlkem768/);
+		const receipt = await transport.publishReceipt(PEER, {
+			refEventId: "a".repeat(64),
+			contextId: "c",
+			status: "delivered",
+		});
+		expect(receipt.ok).toBe(false);
+		expect(publishToRelays).not.toHaveBeenCalled();
+		expect(warn.mock.calls.some((c) => /could not read/.test(c[0] as string))).toBe(true);
 	});
 });
