@@ -51,6 +51,7 @@
 	},
 	"dependencies": {
 		"@noble/hashes": "2.0.1",
+		"@noble/post-quantum": "0.8.0",
 		"@nostr-agx/core": "workspace:*",
 		"nostr-tools": "^2.25.0"
 	},
