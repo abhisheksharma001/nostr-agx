@@ -51,6 +51,12 @@ export {
 	MLKEM768_SECRET_KEY_BYTES,
 	mlKemPublicKeyFromSecretKey,
 } from "./hybrid";
+export {
+	createMemoryHybridSeenStore,
+	HYBRID_SEEN_MAX_PEERS,
+	type HybridSeenStore,
+	isSightingTime,
+} from "./hybrid-seen";
 export * from "./ids";
 export * from "./keys";
 export * from "./kinds";

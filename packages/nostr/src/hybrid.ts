@@ -78,11 +78,16 @@ const DK_EK_START = 1152;
  * (28 + 1 + 1452 + 1 = 1,482). All ASCII, so characters are bytes. */
 export const HYBRID_PREFIX_BYTES = PREFIX.length + CT_BASE64_CHARS + 1;
 
-/** True when `content` is meant to be a hybrid payload (it names the scheme).
- * A NIP-44 v2 payload is plain base64 and can never start this way. Says
- * nothing about whether it opens. */
+/** The family every AGX hybrid seal starts with, whatever its version. */
+const HYBRID_FAMILY = "agx-hybrid-";
+
+/** True when `content` is meant to be a hybrid payload: it names an AGX hybrid
+ * scheme (this version or a later one, so a later version reads as "a scheme
+ * this agent cannot open", not as junk). A NIP-44 v2 payload is plain base64
+ * and can never start this way. Says nothing about whether it opens: only
+ * this version's payload can. */
 export function isHybridPayload(content: unknown): boolean {
-	return typeof content === "string" && content.startsWith(PREFIX);
+	return typeof content === "string" && content.startsWith(HYBRID_FAMILY);
 }
 
 /**

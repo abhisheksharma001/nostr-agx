@@ -7,6 +7,7 @@ import {
 } from "@nostr-agx/core";
 import { type Event, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import { Relay, Subscription } from "nostr-tools/relay";
+import { HYBRID_ENCRYPTION } from "./encryption";
 import { GIFT_WRAP_KIND } from "./kinds";
 import { isSignerUnavailable, type AgxSigner } from "./signer";
 import { isIgnorableReceiptRumor, openMessageRumor, openReceiptRumor } from "./events";
@@ -924,6 +925,9 @@ export async function listenEvents(
 		ws?: WebSocketImpl;
 		/** This agent's ML-KEM-768 keys, to open `nip44+mlkem768` seals. */
 		mlKemSecretKeys?: readonly Uint8Array[];
+		/** Told the sender and the rumor's `created_at` of every hybrid seal
+		 * opened here, so the host can record that the sender uses hybrid. */
+		onHybridOpened?: (from: string, rumorCreatedAt: number) => void;
 	},
 	callback: (
 		data: AgxIncomingMessage | AgxIncomingReceipt,
@@ -1034,7 +1038,7 @@ export async function listenEvents(
 							// hold no ML-KEM key for is reported apart from junk.
 							if (outcome.reason === "unsupported_scheme") {
 								log.warn?.(
-									"AGX: skipped a live gift wrap sealed with nip44+mlkem768: this agent has no ML-KEM key to open it",
+									"AGX: skipped a live gift wrap sealed with an AGX hybrid scheme: this agent holds no ML-KEM key, so it cannot open it",
 									{ relay: url },
 								);
 							}
@@ -1042,6 +1046,9 @@ export async function listenEvents(
 							return;
 						}
 						const unwrapped = outcome.unwrapped;
+						if (unwrapped.scheme === HYBRID_ENCRYPTION) {
+							params.onHybridOpened?.(unwrapped.from, unwrapped.rumor.created_at);
+						}
 
 						// A receipt with a status a newer peer added: ignored, by the spec,
 						// rather than counted and warned about as malformed. Recorded as seen

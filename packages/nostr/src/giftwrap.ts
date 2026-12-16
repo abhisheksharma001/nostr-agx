@@ -337,6 +337,9 @@ export interface UnwrappedRumor {
 	/** The outer wrap's (backdated) `created_at`: what an inbox cursor is
 	 * measured against. */
 	wrapCreatedAt: number;
+	/** How the seal was sealed. A `nip44+mlkem768` seal that opened proves the
+	 * sender uses hybrid (the host records it for the no-downgrade rule). */
+	scheme: "nip44" | typeof HYBRID_ENCRYPTION;
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -439,7 +442,8 @@ export async function unwrapRumorDetailed(params: {
 			return UNOPENABLE;
 		}
 		let rumorJson: string;
-		if (isHybridPayload(seal.content)) {
+		const hybrid = isHybridPayload(seal.content);
+		if (hybrid) {
 			const keys = params.mlKemSecretKeys ?? [];
 			if (keys.length === 0) {
 				return { ok: false, reason: "unsupported_scheme" };
@@ -480,6 +484,7 @@ export async function unwrapRumorDetailed(params: {
 				},
 				wrapId: event.id,
 				wrapCreatedAt: event.created_at,
+				scheme: hybrid ? HYBRID_ENCRYPTION : "nip44",
 			},
 		};
 	} catch (err) {

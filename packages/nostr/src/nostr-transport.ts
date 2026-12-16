@@ -38,6 +38,7 @@ import {
 	supportedEncryption,
 } from "./encryption";
 import { mlKemPublicKeyFromSecretKey } from "./hybrid";
+import { createMemoryHybridSeenStore, type HybridSeenStore } from "./hybrid-seen";
 import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
@@ -114,6 +115,11 @@ export interface NostrTransportConfig {
 	mlKem?: {
 		secretKey: Uint8Array;
 		retiredSecretKeys?: readonly Uint8Array[];
+		/** Where the no-downgrade record is kept (which peers were seen using
+		 * hybrid, and when). Default: in memory, shared by the transports of one
+		 * identity in this process. A host that runs one process per send must
+		 * supply a persistent one, or each send starts with nothing seen. */
+		seenStore?: HybridSeenStore;
 	};
 }
 
@@ -174,21 +180,25 @@ const peerCardCache = new Map<
 >();
 
 /**
- * For each (our identity, peer) pair: the `created_at` of the newest card in
- * which we saw the peer list `nip44+mlkem768` with a usable key. Read by the
- * no-downgrade rule ({@link allowedAfterHybridSeen}).
- *
- * Module-scoped, like the caches above, so it outlives a transport. It is NOT
- * persisted: a new process (each `agx send`) starts with nothing seen, and so
- * reads a hidden card as legacy on its first contact, as every sender does.
- * Not bounded and never expired on purpose: forgetting an entry is a downgrade.
- * One small entry per hybrid peer actually contacted.
+ * The default no-downgrade record ({@link HybridSeenStore}), one per identity
+ * of ours: module-scoped, like the caches above, so it outlives a transport
+ * but not the process. Bounded by {@link HYBRID_SEEN_MAX_PEERS} per identity;
+ * past it new peers are not recorded, and none is ever evicted.
  */
-const hybridSeen = new Map<string, number>();
+const defaultSeenStores = new Map<string, HybridSeenStore>();
 
-/** Test-only: forgets which peers were seen with hybrid. */
+function defaultSeenStore(ourPubkey: string): HybridSeenStore {
+	let store = defaultSeenStores.get(ourPubkey);
+	if (!store) {
+		store = createMemoryHybridSeenStore();
+		defaultSeenStores.set(ourPubkey, store);
+	}
+	return store;
+}
+
+/** Test-only: forgets which peers were seen with hybrid (the default stores). */
 export function __resetHybridSeenForTests(): void {
-	hybridSeen.clear();
+	defaultSeenStores.clear();
 }
 
 /** Drops every cached copy of `pubkey`'s card, whichever identity or relay set
@@ -228,8 +238,13 @@ export class NostrTransport implements AgxTransport {
 	private readonly publicKey: string;
 	/** What this agent sends with, strongest first. */
 	private readonly encryption: readonly string[];
-	/** Our ML-KEM-768 keys, current first; empty when hybrid is off. */
-	private readonly mlKemSecretKeys: readonly Uint8Array[];
+	/** Our ML-KEM-768 keys, current first; empty when hybrid is off. A `#`
+	 * field, so neither `console.log(transport)` nor JSON can show them. */
+	readonly #mlKemSecretKeys: readonly Uint8Array[];
+	/** Which peers were seen using hybrid (unused when hybrid is off). */
+	private readonly hybridSeen: HybridSeenStore;
+	/** Warned once that the sighting store is full. */
+	private warnedSeenFull = false;
 	/** The public half of the current key, for the Agent Card. */
 	private readonly mlKemPublicKey?: Uint8Array;
 	private readonly relays: string[];
@@ -318,9 +333,10 @@ export class NostrTransport implements AgxTransport {
 	) {
 		this.signer = config.signer;
 		this.publicKey = publicKey;
-		this.mlKemSecretKeys = config.mlKem
+		this.#mlKemSecretKeys = config.mlKem
 			? [config.mlKem.secretKey, ...(config.mlKem.retiredSecretKeys ?? [])]
 			: [];
+		this.hybridSeen = config.mlKem?.seenStore ?? defaultSeenStore(publicKey);
 		this.mlKemPublicKey = config.mlKem
 			? mlKemPublicKeyFromSecretKey(config.mlKem.secretKey)
 			: undefined;
@@ -456,7 +472,15 @@ export class NostrTransport implements AgxTransport {
 		// lookup threw) nothing was learned about the peer, and caching "no card"
 		// would hold it to the legacy scheme for the whole window. This send still
 		// reads it as legacy, as it always has; the next one asks again.
-		if (card !== null || status?.reachable === true) {
+		// With hybrid on, "no card" is kept only when EVERY relay said so: the one
+		// holding the card may just have been slow, and keeping the answer would
+		// send a first contact nip44 (or refuse a peer seen with hybrid) for the
+		// whole window after the card is back.
+		const found = card !== null || encryption !== null;
+		const answeredNoCard =
+			status?.reachable === true &&
+			(this.#mlKemSecretKeys.length === 0 || status.complete !== false);
+		if (found || answeredNoCard) {
 			evictExpired(peerCardCache);
 			peerCardCache.set(key, {
 				value,
@@ -480,28 +504,54 @@ export class NostrTransport implements AgxTransport {
 	): Promise<{ scheme: string; recipientMlKemPublicKey?: Uint8Array }> {
 		const view = (await this.cachedPeerLookup(recipient)).encryption;
 		const scheme = chooseEncryption(view?.schemes, this.encryption);
-		if (this.mlKemSecretKeys.length === 0) {
+		if (this.#mlKemSecretKeys.length === 0) {
 			return { scheme };
 		}
-		const pair = `${this.publicKey}|${recipient}`;
 		const key = view?.mlKem768PublicKey ?? undefined;
 		if (scheme === HYBRID_ENCRYPTION) {
-			// Only a sighting that can be acted on counts: with no usable key the
-			// seal is refused anyway, and a bad key proves nothing.
+			// Only a well-formed key counts (right length, canonical base64): with
+			// none the seal is refused anyway. FIPS 203's modulus check runs when
+			// the seal is made, after this.
 			if (key && view) {
-				hybridSeen.set(pair, Math.max(hybridSeen.get(pair) ?? 0, view.createdAt));
+				this.recordSighting(recipient, view.createdAt);
 			}
 			return { scheme, recipientMlKemPublicKey: key };
 		}
-		const seenAt = hybridSeen.get(pair);
+		const seenAt = this.hybridSeen.get(recipient);
 		if (!allowedAfterHybridSeen(scheme, seenAt, view?.createdAt ?? null)) {
 			throw new AgxEncryptionDowngradeError(this.encryption);
 		}
-		if (seenAt !== undefined) {
+		if (seenAt !== undefined && view) {
 			// A newer signed card withdrew it.
-			hybridSeen.delete(pair);
+			this.hybridSeen.forget(recipient, view.createdAt);
 		}
 		return { scheme };
+	}
+
+	/**
+	 * Record that `peer` was seen using hybrid at `createdAt` (a card's, or the
+	 * rumor's of a hybrid seal it sent us, never later than now). A store that
+	 * is full is warned about once; a store that fails is logged. Neither stops
+	 * the send or the poll that found the sighting.
+	 */
+	private recordSighting(peer: string, createdAt: number): void {
+		let recorded: boolean;
+		try {
+			recorded = this.hybridSeen.record(peer, Math.min(createdAt, nowSec()));
+		} catch (err) {
+			this.logger?.warn?.(
+				"AGX: could not record that a peer uses nip44+mlkem768; its downgrade protection is not saved",
+				{ peer, error: err instanceof Error ? err.message : String(err) },
+			);
+			return;
+		}
+		if (!recorded && !this.warnedSeenFull) {
+			this.warnedSeenFull = true;
+			this.logger?.warn?.(
+				"AGX: the nip44+mlkem768 sighting store is full; new hybrid peers are not recorded and get no downgrade protection",
+				{ peer },
+			);
+		}
 	}
 
 	/** Canonicalize `npub…` / hex to lowercase hex; unparseable ids pass through so
@@ -975,7 +1025,7 @@ export class NostrTransport implements AgxTransport {
 		let event: Event;
 		try {
 			const negotiated: { scheme: string; recipientMlKemPublicKey?: Uint8Array } =
-				this.mlKemSecretKeys.length > 0
+				this.#mlKemSecretKeys.length > 0
 					? await this.negotiate(recipient)
 					: { scheme: "nip44" };
 			({ event } = await signReceiptEvent({
@@ -1067,7 +1117,7 @@ export class NostrTransport implements AgxTransport {
 				outcome = await unwrapRumorDetailed({
 					signer: this.signer,
 					event,
-					mlKemSecretKeys: this.mlKemSecretKeys,
+					mlKemSecretKeys: this.#mlKemSecretKeys,
 				});
 			} catch (err) {
 				if (!isSignerUnavailable(err)) {
@@ -1094,6 +1144,11 @@ export class NostrTransport implements AgxTransport {
 				continue;
 			}
 			const unwrapped = outcome.unwrapped;
+			if (unwrapped.scheme === HYBRID_ENCRYPTION) {
+				// A seal it opened proves the sender uses hybrid: replies and
+				// results to it refuse nip44 like any peer seen with hybrid.
+				this.recordSighting(unwrapped.from, unwrapped.rumor.created_at);
+			}
 			// A receipt with a status a newer peer added: ignored, by the spec,
 			// rather than counted and warned about as malformed. Recorded as seen
 			// so it is not reopened on the next poll.
@@ -1149,7 +1204,7 @@ export class NostrTransport implements AgxTransport {
 		}
 		if (unsupportedScheme > 0) {
 			this.logger?.warn?.(
-				`AGX: skipped gift wraps sealed with ${HYBRID_ENCRYPTION}: this agent has no ML-KEM key to open them (configure the key it advertised, or stop advertising ${HYBRID_ENCRYPTION})`,
+				"AGX: skipped gift wraps sealed with an AGX hybrid scheme (nip44+mlkem768): this agent holds no ML-KEM key, so it cannot open them",
 				{ unsupportedScheme },
 			);
 		}
@@ -1297,7 +1352,9 @@ export class NostrTransport implements AgxTransport {
 	private async listenMessages(): Promise<void> {
 		const subscriptions = await listenEvents(this.signer, this.relays, {
 			pubkey: this.publicKey,
-			mlKemSecretKeys: this.mlKemSecretKeys,
+			mlKemSecretKeys: this.#mlKemSecretKeys,
+			onHybridOpened: (from, rumorCreatedAt) =>
+				this.recordSighting(from, rumorCreatedAt),
 			logger: this.logger,
 			ws: this.ws,
 			isKnown: async (transportIds) => {

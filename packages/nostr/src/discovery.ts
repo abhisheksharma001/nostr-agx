@@ -359,12 +359,15 @@ export async function resolvePeerCardWithStatus(
 	reachable: boolean;
 	/** With `withEncryption` only: null when no card was found. */
 	encryption?: PeerEncryption | null;
+	/** With `withEncryption` only: every relay asked answered. "No card" from
+	 * some relays only may just mean the one holding it was slow. */
+	complete?: boolean;
 }> {
 	if (relays.length === 0) {
 		return {
 			card: null,
 			reachable: false,
-			...(options?.withEncryption ? { encryption: null } : {}),
+			...(options?.withEncryption ? { encryption: null, complete: false } : {}),
 		};
 	}
 	const { events, answered } = await fetchByAuthorWithStatus({
@@ -379,7 +382,10 @@ export async function resolvePeerCardWithStatus(
 		card: parsePeerCard(events[0]),
 		reachable: answered > 0,
 		...(options?.withEncryption
-			? { encryption: parsePeerEncryption(events[0]) }
+			? {
+					encryption: parsePeerEncryption(events[0]),
+					complete: answered >= relays.length,
+				}
 			: {}),
 	};
 }
