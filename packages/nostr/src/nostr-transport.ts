@@ -570,11 +570,22 @@ export class NostrTransport implements AgxTransport {
 		// holding the card may just have been slow, and keeping the answer would
 		// send a first contact nip44 (or refuse a peer seen with hybrid) for the
 		// whole window after the card is back.
+		// Nor a card that would be refused: the refusal tells the user to ask the
+		// peer to list a scheme we send, so the next send must see it when they
+		// do. Each send to such a peer looks it up again, and publishes nothing.
+		// "Refused" is no scheme in common with THIS agent's list (hybrid
+		// included when on), read from the view negotiation reads. A card refused
+		// only by the no-downgrade rule is kept: that refusal comes from the
+		// sighting record, checked again on every send, not from the card.
 		const found = card !== null || encryption !== null;
 		const answeredNoCard =
 			status?.reachable === true &&
 			(this.#mlKemSecretKeys.length === 0 || status.complete !== false);
-		if (!own && (found || answeredNoCard)) {
+		if (
+			!own &&
+			(found || answeredNoCard) &&
+			hasCommonEncryption(encryption?.schemes, this.encryption)
+		) {
 			evictExpired(peerCardCache);
 			peerCardCache.set(key, {
 				value,
