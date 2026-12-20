@@ -72,19 +72,21 @@ export async function scanAgentCards(params: {
  * Deterministic pick among the candidates that serve `capability`, pass the
  * allowlist predicate, and can be sent to: a peer whose card lists no scheme in
  * common would only have the request refused, while another peer may serve the
- * same capability. Order: a claimed NIP-05 first (a verifiable identity is
- * the better claim — live verification plugs in here without API change), then
- * pubkey order so the same scan always picks the same agent.
+ * same capability. "Can be sent to" is against `opts.encryption`, this agent's
+ * own send list (with `nip44+mlkem768` when the profile has hybrid on); without
+ * one, the default `nip44` only. Order: a claimed NIP-05 first (a verifiable
+ * identity is the better claim — live verification plugs in here without API
+ * change), then pubkey order so the same scan always picks the same agent.
  */
 export function pickPeer(
 	candidates: DispatchCandidate[],
 	capability: string,
-	opts?: { allowed?: (pubkey: string) => boolean },
+	opts?: { allowed?: (pubkey: string) => boolean; encryption?: readonly string[] },
 ): DispatchCandidate | null {
 	const eligible = candidates
 		.filter((c) => c.capabilities.includes(capability))
 		.filter((c) => opts?.allowed?.(c.pubkey) ?? true)
-		.filter((c) => hasCommonEncryption(c.encryption))
+		.filter((c) => hasCommonEncryption(c.encryption, opts?.encryption))
 		.sort((a, b) => Number(b.nip05 != null) - Number(a.nip05 != null) || (a.pubkey < b.pubkey ? -1 : 1));
 	return eligible[0] ?? null;
 }
@@ -94,6 +96,8 @@ export async function resolveCapabilityPeer(params: {
 	capability: string;
 	relays: string[];
 	allowed: (pubkey: string) => boolean;
+	/** This agent's own send list (see {@link pickPeer}). */
+	encryption?: readonly string[];
 	ws?: WebSocketImpl;
 	logger?: AgxLogger;
 }): Promise<string | null> {
@@ -101,7 +105,10 @@ export async function resolveCapabilityPeer(params: {
 	if (!scan.reachable) {
 		params.logger?.warn?.("card scan: no relay answered — dispatch says UNKNOWN, not empty");
 	}
-	const picked = pickPeer(scan.candidates, params.capability, { allowed: params.allowed });
+	const picked = pickPeer(scan.candidates, params.capability, {
+		allowed: params.allowed,
+		...(params.encryption ? { encryption: params.encryption } : {}),
+	});
 	if (!picked) {
 		return null;
 	}

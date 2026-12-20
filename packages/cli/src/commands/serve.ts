@@ -12,6 +12,7 @@ import {
 	type Task,
 } from "@nostr-agx/core";
 import { BuzzClient, postStatus, publishProfile, staffRoom, subscribeRoom } from "@nostr-agx/buzz";
+import { supportedEncryption } from "@nostr-agx/nostr";
 import kleur from "kleur";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
@@ -778,6 +779,9 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			// the payload relays (where cards live) are only reachable there.
 			ws: transport.webSocket,
 			allowed: (pubkey) => options.allowAll === true || allowed.has(pubkey),
+			// Only peers this agent can send to: its own list, with hybrid exactly
+			// when the profile holds an ML-KEM key (as `createTransport` decides).
+			encryption: supportedEncryption(identity.mlKemSecretKey !== undefined),
 			logger,
 		}),
 	);
