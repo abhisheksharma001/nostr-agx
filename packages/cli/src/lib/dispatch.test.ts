@@ -151,3 +151,55 @@ describe("pickPeer: a peer this agent cannot send to", () => {
 		expect(pickPeer(candidates, "invoice.audit")).toBeNull();
 	});
 });
+
+// NOS-31: "can be sent to" is decided against THIS agent's own list, which has
+// `nip44+mlkem768` in front when the profile has hybrid on. Without a list
+// given, it is the default `nip44` only, as before.
+describe("pickPeer: this agent's own encryption list", () => {
+	const HYBRID = "nip44+mlkem768";
+	const WITH_HYBRID = [HYBRID, "nip44"];
+	const auditor = (pubkey: string, encryption?: string[]): DispatchCandidate => ({
+		pubkey,
+		npub: `npub1${pubkey.slice(0, 8)}`,
+		nip05: null,
+		capabilities: ["invoice.audit"],
+		...(encryption === undefined ? {} : { encryption }),
+	});
+
+	it("picks a peer that lists only hybrid when this agent has hybrid on", () => {
+		const candidates = [auditor("a".repeat(64), [HYBRID])];
+		expect(pickPeer(candidates, "invoice.audit", { encryption: WITH_HYBRID })?.pubkey).toBe(
+			"a".repeat(64),
+		);
+	});
+
+	it("skips a peer that lists only hybrid when this agent has hybrid off", () => {
+		const candidates = [auditor("a".repeat(64), [HYBRID]), auditor("b".repeat(64))];
+		expect(pickPeer(candidates, "invoice.audit")?.pubkey).toBe("b".repeat(64));
+		expect(pickPeer(candidates, "invoice.audit", { encryption: ["nip44"] })?.pubkey).toBe(
+			"b".repeat(64),
+		);
+	});
+
+	it("still skips a peer with no scheme in common when hybrid is on", () => {
+		const candidates = [auditor("a".repeat(64), ["only-a-future-scheme"]), auditor("b".repeat(64))];
+		expect(pickPeer(candidates, "invoice.audit", { encryption: WITH_HYBRID })?.pubkey).toBe(
+			"b".repeat(64),
+		);
+	});
+
+	it("resolveCapabilityPeer passes this agent's list on to the pick", async () => {
+		const { resolveCapabilityPeer } = await import("./dispatch.js");
+		const event = { id: "a", pubkey: "a".repeat(64), kind: 11337, created_at: 1, content: "{}" };
+		fetchByFilterWithStatus.mockResolvedValue({ events: [event] as unknown as Event[], answered: 1 });
+		parsePeerCard.mockReturnValue({
+			displayName: null,
+			capabilities: ["invoice.audit"],
+			nip05: null,
+			encryption: [HYBRID],
+		} as never);
+		const params = { capability: "invoice.audit", relays: ["ws://r"], allowed: () => true };
+		expect(await resolveCapabilityPeer({ ...params, encryption: WITH_HYBRID })).toBe("a".repeat(64));
+		expect(await resolveCapabilityPeer(params)).toBeNull();
+	});
+});
