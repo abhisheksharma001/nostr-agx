@@ -35,6 +35,7 @@ import {
 	AgxNoCommonEncryptionError,
 	allowedAfterHybridSeen,
 	chooseEncryption,
+	hasCommonEncryption,
 	HYBRID_ENCRYPTION,
 	SUPPORTED_ENCRYPTION,
 	supportedEncryption,
@@ -1042,7 +1043,8 @@ export class NostrTransport implements AgxTransport {
 		// is signed or encrypted. The card comes through a 10-minute cache that
 		// outlives the transport (the same key as the relay list's), so a peer is
 		// looked up once per window for an identity and relay set, not once per
-		// send. No card, or a card we cannot read at all, reads as legacy `nip44`,
+		// send; a card that would be refused is not kept, so it is looked up on
+		// each send. No card, or a card we cannot read at all, reads as legacy `nip44`,
 		// which is what every send did before. A peer that lists nothing we
 		// support is refused here. The scheme chosen goes on to build the seal
 		// below (`signMessageEvent`), which refuses one it has no seal for rather

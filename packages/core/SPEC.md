@@ -88,18 +88,29 @@ its own, ordered from strongest to weakest.
   the peer did not list (in particular not to `nip44`), and **MUST** report an error that is
   distinct from other send failures. The error's text **MUST NOT** repeat strings from the peer's
   card, which anyone can publish.
-- An `encryption` field that is present but not an array of short strings (reference limits: at
-  most 16 entries of at most 64 characters each) is read as an empty list, so there is no common
-  scheme. It does not hide the card's other fields. An empty list is likewise a peer that lists no
-  scheme.
+- The list is read entry by entry. An entry that is not a short string (reference limit: at most 64
+  characters) is skipped, and the entries next to it are still read, so one entry a reader does not
+  understand never hides the schemes listed beside it. A reader keeps at most the first 16 readable
+  entries and ignores the rest, so a card lists the schemes it most wants used first and keeps the
+  list short. An `encryption` field that is present but not an array is read as an empty list, so
+  there is no common scheme. None of this hides the card's other fields. An empty list, or one with
+  no readable entry, is likewise a peer that lists no scheme.
 - A sender MAY use a cached card (reference: a 10-minute cache, shared by every transport with the
   same identity and relays), so a change to a peer's list can take up to that long to be noticed.
   A lookup in which no relay answered says nothing about the peer: it reads as legacy for that send
-  and **SHOULD NOT** be cached, so the next send asks again. An answer is cached, whether it found
-  a card or found there is none, except that a sender with hybrid on keeps "there is none" only when
-  **every** relay it asked answered: a "none" from the relays that answered first may just mean the
-  one holding the card was slow, and keeping it would send `nip44` to a first contact (or refuse a
-  peer seen with hybrid) for the whole window after the card is back.
+  and **SHOULD NOT** be cached, so the next send asks again. An answer from at least one relay is
+  cached, whether it found a card or found there is none, with two exceptions. A card with no scheme
+  in common with the sender's own list (which includes `nip44+mlkem768` when the sender has hybrid
+  on) **SHOULD NOT** be cached, so a peer that starts listing a scheme the sender has is sent to on
+  the next try (each refused send costs one card lookup and publishes nothing). And a sender with
+  hybrid on keeps "there is none" only when **every** relay it asked answered: a "none" from the
+  relays that answered first may just mean the one holding the card was slow, and keeping it would
+  send `nip44` to a first contact (or refuse a peer seen with hybrid) for the whole window after the
+  card is back. A card that has a scheme in common is cached even when the send is refused by the
+  no-downgrade rule below: that refusal comes from the sender's record of sightings, which is checked
+  again on every send against the cached card, not from the card alone (a hybrid message from the
+  peer lifts it at once), and a newer card that lifts it is noticed within the window, like any
+  other change to a card.
 - Where the card is asked. A sender asks its own relays. A sender with hybrid on whose own relays
   have no card for the peer also asks the peer's own relays: those that the peer's NIP-65 relay list
   (kind `10002`, signed by the peer) marks `write` or leaves unmarked, since NIP-65 says to read
@@ -144,6 +155,21 @@ Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` ex
   as legacy.
 - Receipts (`3839`) were not covered and travelled as `nip44`. Addressed for an agent with hybrid on:
   its receipts are negotiated like messages. An agent with hybrid off still sends them as `nip44`.
+- "No card" is concluded once one relay answers with nothing while the others time out or refuse, so
+  the relay that holds the card is never heard, and that answer is cached like any other. A party
+  that can answer for one of the sender's relays and keep the rest from answering can therefore hold
+  the sender to legacy `nip44` for the cache window. Addressed in part, for a sender with hybrid on:
+  it keeps "there is none" only when every relay it asked answered, it also asks the peer's own
+  write relays, and a peer it has seen use hybrid is refused rather than sent `nip44` (the
+  no-downgrade rule, below). The send in hand still reads a first contact with no card as legacy
+  (trust on first use). For a sender with hybrid off it stands as it was, and is harmless: `nip44`
+  is the only scheme it sends, so there is no weaker scheme to be held to.
+- A relay can serve an older card that its author signed and has since replaced. The signature still
+  checks, so the sender reads the older `encryption` list, and caches it if it has a scheme in common.
+  Addressed in part, for a sender with hybrid on: once it has seen the peer use hybrid, the same or an
+  older card that no longer lists hybrid is refused rather than sent `nip44`, and a relay cannot lower
+  the newest sighting (the no-downgrade rule, below). Before any sighting, an older card is read as
+  it is (trust on first use). For a sender with hybrid off it is harmless, for the same reason.
 
 No downgrade after hybrid was seen. A sender with hybrid on **MUST NOT** send a scheme other than
 `nip44+mlkem768` to a peer once it has seen that peer use hybrid, unless the card it reads now is
