@@ -1161,3 +1161,75 @@ describe("final polish: answering strangers cannot push out a card sighting (rev
 		expect(record).toHaveBeenCalledWith(PEER, cardAt);
 	});
 });
+
+// NOS-30 review on NOS-31's own lookup: a card that would be refused (no scheme
+// in common with THIS agent's list, which has nip44+mlkem768 when hybrid is on)
+// is not cached, so a peer that fixes its card is sent to on the next try. The
+// encryption view decides, not the parsed card (here the card is null).
+describe("what the card cache keeps, with this agent's own list", () => {
+	const onlyHybrid = (createdAt = 1_000): View => ({
+		schemes: [HYBRID_ENCRYPTION],
+		mlKem768PublicKey: peerKem.publicKey,
+		createdAt,
+	});
+
+	it("does not keep a card that lists nothing a hybrid agent can send", async () => {
+		view = { schemes: ["only-a-future-scheme"], mlKem768PublicKey: null, createdAt: 1 };
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(false);
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+		expect(publishToRelays).not.toHaveBeenCalled();
+	});
+
+	it("sends hybrid on the next try once that peer lists it", async () => {
+		view = { schemes: ["only-a-future-scheme"], mlKem768PublicKey: null, createdAt: 1 };
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+		view = onlyHybrid(2);
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+	});
+
+	it("keeps a card that lists only hybrid when this agent has hybrid on", async () => {
+		view = onlyHybrid();
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(true);
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(true);
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+	});
+
+	it("does not keep a card that lists only hybrid when this agent has hybrid off", async () => {
+		view = onlyHybrid();
+		const { transport } = await setup();
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(false);
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(false);
+		expect(resolvePeerCard).toHaveBeenCalledTimes(2);
+	});
+
+	it("still sends nip44 to a peer with no card and keeps that answer", async () => {
+		view = null;
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "one" })).ok).toBe(true);
+		expect((await transport.publishMessage(PEER, { text: "two" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(false);
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+	});
+
+	// The no-downgrade refusal comes from the sighting record, checked on every
+	// send, not from the card: a card with a scheme in common is kept even when
+	// that rule refuses the send (see the cache paragraph of SPEC.md).
+	it("keeps a card refused only by the no-downgrade rule", async () => {
+		view = hybridCard(1_000);
+		const { transport } = await setup({ hybrid: true });
+		expect((await transport.publishMessage(PEER, { text: "first" })).ok).toBe(true);
+		nextWindow();
+		resolvePeerCard.mockClear();
+		publishToRelays.mockClear();
+		view = legacyCard(999);
+		expect((await transport.publishMessage(PEER, { text: "x" })).ok).toBe(false);
+		expect((await transport.publishMessage(PEER, { text: "y" })).ok).toBe(false);
+		expect(resolvePeerCard).toHaveBeenCalledOnce();
+		expect(publishToRelays).not.toHaveBeenCalled();
+	});
+});
