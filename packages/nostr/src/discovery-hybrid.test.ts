@@ -106,7 +106,21 @@ describe("parsePeerEncryption", () => {
 		expect(parsePeerEncryption(cardEvent({ encryption: "nip44" }))?.schemes).toEqual([]);
 		expect(
 			parsePeerEncryption(cardEvent({ encryption: Array(17).fill("nip44") }))?.schemes,
-		).toEqual([]);
+		).toEqual(Array(16).fill("nip44"));
+	});
+
+	it("reads the list entry by entry: a bad entry never hides hybrid next to it", () => {
+		// The same per-entry reading as parsePeerCard, on the encryption view a
+		// sender negotiates from, also for a card dropped for another field.
+		const event = cardEvent({
+			org: "o".repeat(201),
+			encryption: [{ future: "object-entry" }, 7, "x".repeat(65), HYBRID_ENCRYPTION, "nip44"],
+			encryptionKeys: { [HYBRID_ENCRYPTION]: B64 },
+		});
+		expect(parsePeerCard(event)).toBeNull();
+		const view = parsePeerEncryption(event);
+		expect(view?.schemes).toEqual([HYBRID_ENCRYPTION, "nip44"]);
+		expect(view?.mlKem768PublicKey).toEqual(kem.publicKey);
 	});
 
 	it.each([
