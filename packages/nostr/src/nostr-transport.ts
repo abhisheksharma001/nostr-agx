@@ -70,8 +70,11 @@ import {
 import {
 	eventExpiration,
 	MAX_WRAP_BACKDATE_SEC,
+	type Rumor,
+	type UnwrapOutcome,
 	type UnwrappedRumor,
 	unwrapRumorDetailed,
+	wrapRumor,
 } from "./giftwrap";
 import {
 	listenEvents,
@@ -1628,6 +1631,57 @@ export class NostrTransport implements AgxTransport {
 			this.ws,
 		);
 		return { ok: a.ok && b.ok };
+	}
+
+	/**
+	 * Seal and gift-wrap a rumor the HOST built (a Buzz room key share, for
+	 * instance) for `to`, with the scheme a message to `to` would get: the same
+	 * card lookup, choice and, with hybrid on, the same no-downgrade rule and
+	 * sighting record as `publishMessage`. Throws
+	 * {@link AgxNoCommonEncryptionError} (or its downgrade and record kinds)
+	 * when a message to `to` would be refused; nothing is signed then. Does not
+	 * publish: hand the wrap to {@link publishGiftWrap}.
+	 *
+	 * The rumor is sealed as given. Unlike a message, it does not get this
+	 * agent's ML-KEM key tag: the host owns the rumor (and its id).
+	 */
+	async wrapRumorFor(to: string, rumor: Rumor, sentAt: number = nowSec()): Promise<Event> {
+		const recipient = normalizePubkey(to);
+		if (!recipient) {
+			throw new Error(`Invalid recipient identity: "${to}"`);
+		}
+		const negotiated = await this.negotiate(recipient);
+		return wrapRumor({
+			signer: this.signer,
+			rumor,
+			recipientPubkey: recipient,
+			nowSec: sentAt,
+			encryption: negotiated.scheme,
+			recipientMlKemPublicKey: negotiated.recipientMlKemPublicKey,
+		});
+	}
+
+	/**
+	 * Open one gift wrap the host fetched itself (`agx room receive` reads its
+	 * inbox for key shares) the way {@link poll} opens one: with this agent's
+	 * ML-KEM keys, current and retired, and a `nip44+mlkem768` seal that opens
+	 * is a sighting of its sender, as a hybrid message is. A hybrid seal with
+	 * no ML-KEM key to open it comes back as `unsupported_scheme`.
+	 */
+	async openGiftWrap(event: Event): Promise<UnwrapOutcome> {
+		const outcome = await unwrapRumorDetailed({
+			signer: this.signer,
+			event,
+			mlKemSecretKeys: this.#mlKemSecretKeys,
+		});
+		if (outcome.ok && outcome.unwrapped.scheme === HYBRID_ENCRYPTION) {
+			this.noteInboundSighting(
+				outcome.unwrapped.from,
+				outcome.unwrapped.rumor.created_at,
+				outcome.unwrapped.senderMlKemPublicKey,
+			);
+		}
+		return outcome;
 	}
 
 	/**

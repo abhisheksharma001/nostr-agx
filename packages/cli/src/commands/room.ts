@@ -522,6 +522,9 @@ export async function roomShareCommand(
 			recipients: recipients.map((r) => toHexPubkey(r, "recipient")),
 			allowlist,
 			publish: (wrap, recipientPubkey) => transport.publishGiftWrap(recipientPubkey, wrap),
+			// The scheme a message to that member would get (hybrid included), or
+			// the same refusal: the member is then listed under `refused`.
+			wrap: (rumor, recipientPubkey, nowSec) => transport.wrapRumorFor(recipientPubkey, rumor, nowSec),
 		});
 		emitStdoutJson({
 			room: record.channelId,
@@ -633,6 +636,7 @@ export async function roomRotateCommand(
 				recipients,
 				allowlist: [...new Set([record.requester, ...record.participants])],
 				publish: (wrap, recipientPubkey) => transport.publishGiftWrap(recipientPubkey, wrap),
+				wrap: (rumor, recipientPubkey, nowSec) => transport.wrapRumorFor(recipientPubkey, rumor, nowSec),
 			});
 			for (const d of result.delivered) {
 				okLine(`new key delivered to ${toDisplayNpub(d.pubkey)}  ${d.wrapId.slice(0, 16)}`);
@@ -756,9 +760,21 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 		const seen = newSeenStore(profileName);
 		const imported: { from: string; room: string }[] = [];
 		const refused: { from: string; reason: string }[] = [];
+		// Hybrid seals this profile holds no ML-KEM key for: not opened, not
+		// recorded as seen (they open once a key is back), only counted.
+		let unsupportedScheme = 0;
+		// Opened like a polled wrap: with the profile's ML-KEM keys, and a hybrid
+		// seal that opens counts as a sighting of its sender.
+		const unwrap = async (event: (typeof events)[number]) => {
+			const outcome = await transport.openGiftWrap(event);
+			if (!outcome.ok && outcome.reason === "unsupported_scheme") {
+				unsupportedScheme += 1;
+			}
+			return outcome.ok ? outcome.unwrapped : null;
+		};
 		for (const event of events) {
 			// One throwaway decrypt per wrap; a non-share wrap is simply not ours.
-			const result = await receiveKeyShare({ signer: identity.signer, event, allowlist });
+			const result = await receiveKeyShare({ signer: identity.signer, event, allowlist, unwrap });
 			if (result === null) {
 				continue;
 			}
@@ -782,6 +798,7 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 			scanned: events.length,
 			imported: imported.map((i) => i.room),
 			refused,
+			...(unsupportedScheme > 0 ? { unsupportedScheme } : {}),
 		});
 		for (const i of imported) {
 			okLine(`key imported for room ${i.room} (from ${i.from}) — the room's bodies seal/open with it from now on`);
@@ -789,7 +806,14 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 		for (const r of refused) {
 			warn(`dropped a key share from ${r.from}: ${r.reason}`);
 		}
-		if (imported.length === 0 && refused.length === 0) {
+		if (unsupportedScheme > 0) {
+			warn(
+				unsupportedScheme === 1
+					? "1 gift wrap is sealed with nip44+mlkem768 and this profile holds no ML-KEM key, so it was not opened (it may be a key share)"
+					: `${unsupportedScheme} gift wraps are sealed with nip44+mlkem768 and this profile holds no ML-KEM key, so they were not opened (they may be key shares)`,
+			);
+		}
+		if (imported.length === 0 && refused.length === 0 && unsupportedScheme === 0) {
 			info(`no key shares in the window (scanned ${events.length} gift wraps over ${Math.round(waitMs / 1000)}s of history)`);
 		}
 	} finally {

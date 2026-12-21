@@ -1,4 +1,5 @@
 import {
+	AgxNoCommonEncryptionError,
 	createRumor,
 	MESSAGE_KIND,
 	normalizePubkey,
@@ -6,6 +7,7 @@ import {
 	unwrapRumor,
 	wrapRumor,
 	type Rumor,
+	type UnwrappedRumor,
 } from "@nostr-agx/nostr";
 import type { Event } from "nostr-tools";
 import { decodeRoomKey, encodeRoomKey, ROOM_KEY_BYTES } from "./cipher.js";
@@ -127,6 +129,14 @@ export async function shareRoomKey(params: {
 	/** Publish one wrap: `(wrap, recipientHex)`. The 1:1 transport's
 	 * `publishGiftWrap` is the expected implementation. */
 	publish: (wrap: Event, recipientPubkey: string) => Promise<unknown>;
+	/** Seal and wrap one member's share rumor. Default: `wrapRumor` with plain
+	 * `nip44`. A host with a `NostrTransport` passes its `wrapRumorFor`, so a
+	 * share gets the scheme a message to that member would (hybrid included),
+	 * and is refused where a message would be: a thrown
+	 * `AgxNoCommonEncryptionError` (or a kind of it) puts that member in
+	 * `refused` with the error's own fixed text, and nothing is published to
+	 * it. Any other error is thrown. */
+	wrap?: (rumor: Rumor, recipientPubkey: string, nowSec: number) => Promise<Event>;
 	nowSec?: number;
 }): Promise<ShareRoomKeyResult> {
 	if (params.recipients.length === 0) {
@@ -159,7 +169,18 @@ export async function shareRoomKey(params: {
 			recipientPubkey: hex,
 			nowSec,
 		});
-		const wrap = await wrapRumor({ signer: params.signer, rumor, recipientPubkey: hex, nowSec });
+		let wrap: Event;
+		try {
+			wrap = params.wrap
+				? await params.wrap(rumor, hex, nowSec)
+				: await wrapRumor({ signer: params.signer, rumor, recipientPubkey: hex, nowSec });
+		} catch (err) {
+			if (err instanceof AgxNoCommonEncryptionError) {
+				refused.push({ recipient, pubkey: hex, reason: err.message });
+				continue;
+			}
+			throw err;
+		}
 		await params.publish(wrap, hex);
 		delivered.push({ recipient, pubkey: hex, wrapId: wrap.id });
 	}
@@ -209,8 +230,16 @@ export async function receiveKeyShare(params: {
 	event: Event;
 	/** Hex pubkeys whose key shares this client accepts. */
 	allowlist: string[];
+	/** Open the gift wrap; null when it does not open. Default: `unwrapRumor`
+	 * with the signer alone, which cannot open a `nip44+mlkem768` seal. A host
+	 * with a `NostrTransport` passes one over its `openGiftWrap`, which opens
+	 * hybrid with the agent's ML-KEM keys and notes the sender as seen using
+	 * hybrid. */
+	unwrap?: (event: Event) => Promise<UnwrappedRumor | null>;
 }): Promise<ReceiveKeyShareResult> {
-	const unwrapped = await unwrapRumor({ signer: params.signer, event: params.event });
+	const unwrapped = params.unwrap
+		? await params.unwrap(params.event)
+		: await unwrapRumor({ signer: params.signer, event: params.event });
 	if (!unwrapped) {
 		return null;
 	}
