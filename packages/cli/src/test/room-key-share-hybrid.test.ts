@@ -243,7 +243,9 @@ describe("room share negotiates the seal per member", () => {
 
 	it("room rotate keeps the new key but exits 6, with a re-share hint, when members are refused for encryption", async () => {
 		const before = wrapsTo("lg-member").length;
-		const oldKey = getProfile("hy-owner").roomKeys[hybridRoom];
+		// Before its first rotation the room seals with the profile's roomKey.
+		const oldKey = getProfile("hy-owner").roomKeys[hybridRoom] ?? getProfile("hy-owner").roomKey;
+		expect(oldKey).toBe(KEY);
 		const run = await agx("--profile", "hy-owner", "--json", "room", "rotate", hybridRoom, npub.gone!, npub["lg-member"]!);
 		expect(run.code, run.stderr).toBe(6);
 		const rotated = doc<{ rotated: boolean; delivered: string[]; refused: { to: string; reason: string; code: string }[] }>(run);
