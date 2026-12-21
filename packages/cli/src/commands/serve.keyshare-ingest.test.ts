@@ -266,3 +266,42 @@ describe("serve ingests room keys live", () => {
 function silentLogger(): Parameters<typeof createTransport>[2] {
 	return { debug: () => {}, log: () => {}, warn: () => {}, error: () => {} } as unknown as Parameters<typeof createTransport>[2];
 }
+
+describe("serve ingests a hybrid-sealed room key live (NOS-31)", () => {
+	it("a share sealed nip44+mlkem768 opens with the member's ML-KEM key and is imported", async () => {
+		const { HYBRID_SCHEME } = await import("@nostr-agx/nostr");
+		// Both ends have hybrid on, and the member's card lists it with its key,
+		// so the owner's share is sealed nip44+mlkem768.
+		await ownerCli("identity", "hybrid-key");
+		expect(await runCli(["identity", "hybrid-key"])).toBe(0);
+		const card = await createTransport(getProfile("default"), loadIdentity("default"), silentLogger(), { profileName: "default" });
+		try {
+			const published = await card.publishDiscovery({ org: "member", capabilities: [], payloadTypes: ["application/a2a+json"] });
+			expect(published.ok).toBe(true);
+		} finally {
+			await card.stop().catch(() => undefined);
+		}
+		await ownerCli("--json", "room", "create", ROOM_TASK, "--topic", "pq");
+		const created = buzz.storedEvents().find((e) => e.kind === 9007);
+		roomId = created!.tags.find((t) => t[0] === "h")![1];
+		await ownerCli("room", "staff", roomId, memberNpub);
+		await startServe();
+
+		await ownerCli("room", "share", roomId, memberNpub);
+		await vi.waitFor(() => expect(importsInOutput(), output.join("\n")).toBeGreaterThan(0), WAIT);
+		expect(getProfile("default").roomKeys[roomId]).toBe(KEY0);
+
+		// What reached the member was hybrid: every wrap addressed to it.
+		const member = loadIdentity("default");
+		const wraps = relay.events().filter((e) => e.kind === 1059 && e.tags.some((t) => t[0] === "p" && t[1] === memberHex));
+		expect(wraps.length).toBeGreaterThan(0);
+		for (const wrap of wraps) {
+			const seal = JSON.parse(await member.signer.nip44Decrypt(wrap.pubkey, wrap.content)) as { content: string };
+			expect(seal.content.startsWith(`${HYBRID_SCHEME}:`)).toBe(true);
+		}
+
+		// And the live room client was re-armed with it.
+		await say("post-quantum");
+		await vi.waitFor(() => expect(repliesUnder("post-quantum", KEY0), output.join("\n")).toBe(1), WAIT);
+	}, 45_000);
+});
