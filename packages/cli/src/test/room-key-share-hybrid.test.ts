@@ -154,10 +154,14 @@ describe("room share negotiates the seal per member", () => {
 		expect(shared.refused).toHaveLength(1);
 		expect(shared.refused[0]?.to).toBe(npub.gone);
 		expect(shared.refused[0]?.reason).toMatch(/^Encryption downgrade refused: /);
-		expect(run.stderr).toContain(`not sent to ${npub.gone}: Encryption downgrade refused`);
 		// Nothing was published to it.
 		expect(wrapsTo("gone")).toHaveLength(0);
 		expect(`${run.stdout}${run.stderr}`).not.toContain(KEY);
+		// Without --json, the terminal line names it with the same text.
+		const human = await agx("--profile", "hy-owner", "room", "share", hybridRoom, npub.gone!, npub["lg-member"]!);
+		expect(human.code, human.stderr).toBe(0);
+		expect(`${human.stdout}${human.stderr}`).toContain(`not sent to ${npub.gone}: Encryption downgrade refused`);
+		expect(wrapsTo("gone")).toHaveLength(0);
 	}, 30_000);
 
 	it("exits non-zero when the only member named is refused for encryption", async () => {
@@ -230,9 +234,14 @@ describe("room receive opens a hybrid share", () => {
 		expect(received.imported).toEqual([]);
 		expect(received.refused).toEqual([]);
 		expect(received.unsupportedScheme).toBe(1);
-		expect(run.stderr).toContain(
+		expect(getProfile("nokey-member").roomKeys[hybridRoom]).toBeUndefined();
+		// Not recorded as seen: a second run counts it again, and says so.
+		const human = await agx("--profile", "nokey-member", "room", "receive");
+		expect(human.code, human.stderr).toBe(0);
+		expect(`${human.stdout}${human.stderr}`).toContain(
 			"1 gift wrap is sealed with nip44+mlkem768 and this profile holds no ML-KEM key, so it was not opened (it may be a key share)",
 		);
+		expect(`${human.stdout}${human.stderr}`).not.toContain("no key shares in the window");
 		expect(getProfile("nokey-member").roomKeys[hybridRoom]).toBeUndefined();
 	}, 30_000);
 
