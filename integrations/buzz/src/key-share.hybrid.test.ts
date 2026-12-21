@@ -64,7 +64,7 @@ describe("shareRoomKey with a negotiated wrap", () => {
 
 	it("refuses a member the wrap refuses for encryption, in the refusal's own fixed words, and still serves the others", async () => {
 		const downgrade = new AgxEncryptionDowngradeError();
-		const publish = vi.fn(async () => {});
+		const publish = vi.fn(async (_wrap: Event, _recipientPubkey: string) => {});
 		const result = await shareRoomKey({
 			signer: sender,
 			room: "room-a",
