@@ -166,6 +166,18 @@ describe("wrapRumorFor: a host rumor is sealed with the negotiated scheme", () =
 		expect(calls.sign).toBe(0);
 	});
 
+	it("refuses (no seal signed) a peer whose card lists nip44+mlkem768 with no usable key, with no nip44 fallback", async () => {
+		const store = createMemoryHybridSeenStore();
+		view = { schemes: [HYBRID_ENCRYPTION, "nip44"], mlKem768PublicKey: null, createdAt: 1_000 };
+		const { transport, calls, publicKey } = await setup({ hybrid: true, seenStore: store });
+		const err = await transport.wrapRumorFor(PEER, hostRumor(publicKey, PEER), NOW).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(AgxNoCommonEncryptionError);
+		expect(err).not.toBeInstanceOf(AgxEncryptionDowngradeError);
+		expect(calls.sign).toBe(0);
+		// A card without a usable key is no sighting.
+		expect(store.get(PEER)).toBeUndefined();
+	});
+
 	it("with hybrid off, refuses a peer whose card lists no scheme this agent sends (NOS-30)", async () => {
 		view = { schemes: ["x-future"], mlKem768PublicKey: null, createdAt: 1_000 };
 		const { transport, calls, publicKey } = await setup();
@@ -230,6 +242,19 @@ describe("openGiftWrap: a wrap the host fetched opens like a polled one", () => 
 		});
 		const outcome = await transport.openGiftWrap(await hybridShareFromPeer(publicKey));
 		expect(outcome.ok).toBe(true);
+	});
+
+	it("records no sighting for a hybrid seal that does not open (another ML-KEM key)", async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore();
+		const { transport, publicKey } = await setup({ hybrid: true, secret, seenStore: store });
+		const outcome = await transport.openGiftWrap(await hybridShareFromPeer(publicKey, generateMlKemKeyPair()));
+		expect(outcome).toEqual({ ok: false, reason: "unopenable" });
+		// Nothing seen: with the peer's card hidden, nip44 is still allowed.
+		view = null;
+		const sealed = await transport.wrapRumorFor(PEER, hostRumor(publicKey, PEER), NOW);
+		expect(isHybridSeal(sealed)).toBe(false);
+		expect(store.get(PEER)).toBeUndefined();
 	});
 
 	it("says unsupported_scheme for a hybrid seal when the agent holds no ML-KEM key", async () => {

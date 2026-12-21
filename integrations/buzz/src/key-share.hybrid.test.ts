@@ -80,7 +80,7 @@ describe("shareRoomKey with a negotiated wrap", () => {
 			},
 			nowSec: NOW,
 		});
-		expect(result.refused).toEqual([{ recipient: aHex, pubkey: aHex, reason: downgrade.message }]);
+		expect(result.refused).toEqual([{ recipient: aHex, pubkey: aHex, reason: downgrade.message, code: "encryption_downgrade" }]);
 		expect(result.delivered.map((d) => d.pubkey)).toEqual([bHex]);
 		// Nothing was published for the refused member.
 		expect(publish).toHaveBeenCalledTimes(1);
@@ -102,7 +102,45 @@ describe("shareRoomKey with a negotiated wrap", () => {
 			nowSec: NOW,
 		});
 		expect(result.delivered).toEqual([]);
-		expect(result.refused).toEqual([{ recipient: aHex, pubkey: aHex, reason: noCommon.message }]);
+		expect(result.refused).toEqual([{ recipient: aHex, pubkey: aHex, reason: noCommon.message, code: "no_common_encryption" }]);
+	});
+
+	it("knows the refusal family by name too (a second copy of @nostr-agx/nostr)", async () => {
+		const foreign = (name: string, message: string) => Object.assign(new Error(message), { name });
+		const errors: Record<string, Error> = {
+			[aHex]: foreign("AgxEncryptionDowngradeError", "Encryption downgrade refused: fixed text."),
+			[bHex]: foreign("AgxEncryptionRecordUnavailableError", "Encryption refused: fixed text."),
+		};
+		const result = await shareRoomKey({
+			signer: sender,
+			room: "room-a",
+			key: generateRoomKey(),
+			recipients: [aHex, bHex],
+			allowlist: [aHex, bHex],
+			publish: async () => {},
+			wrap: async (_rumor, recipientPubkey) => {
+				throw errors[recipientPubkey];
+			},
+			nowSec: NOW,
+		});
+		expect(result.delivered).toEqual([]);
+		expect(result.refused).toEqual([
+			{ recipient: aHex, pubkey: aHex, reason: "Encryption downgrade refused: fixed text.", code: "encryption_downgrade" },
+			{ recipient: bHex, pubkey: bHex, reason: "Encryption refused: fixed text.", code: "no_common_encryption" },
+		]);
+	});
+
+	it("gives the other refusals a code as well", async () => {
+		const result = await shareRoomKey({
+			signer: sender,
+			room: "room-a",
+			key: generateRoomKey(),
+			recipients: [aHex, "not-a-pubkey"],
+			allowlist: [bHex],
+			publish: async () => {},
+			nowSec: NOW,
+		});
+		expect(result.refused.map((r) => r.code)).toEqual(["not_member", "invalid_pubkey"]);
 	});
 
 	it("lets any other wrap failure through", async () => {
