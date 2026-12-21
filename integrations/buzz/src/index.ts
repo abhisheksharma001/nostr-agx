@@ -37,6 +37,8 @@ export {
 	createKeyShareRumor,
 	type KeyShareDelivery,
 	type KeyShareRefusal,
+	type KeyShareRefusalCode,
+	isEncryptionRefusal,
 	type KeyShareRefused,
 	openKeyShareRumor,
 	type ReceivedKeyShare,

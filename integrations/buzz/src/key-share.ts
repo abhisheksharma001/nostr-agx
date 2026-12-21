@@ -1,4 +1,5 @@
 import {
+	AgxEncryptionDowngradeError,
 	AgxNoCommonEncryptionError,
 	createRumor,
 	MESSAGE_KIND,
@@ -61,11 +62,49 @@ export interface KeyShareDelivery {
 	wrapId: string;
 }
 
+/** Why a member got no share, as a value a caller can branch on:
+ * `invalid_pubkey` and `not_member` are the caller's input; the other two are
+ * the encryption refusals a message to that member would get too
+ * (`encryption_downgrade` for the no-downgrade rule, `no_common_encryption`
+ * for every other kind of that refusal). */
+export type KeyShareRefusalCode =
+	| "invalid_pubkey"
+	| "not_member"
+	| "no_common_encryption"
+	| "encryption_downgrade";
+
 export interface KeyShareRefusal {
 	recipient: string;
 	pubkey: string | null;
 	/** Why this peer got nothing: never key material. */
 	reason: string;
+	code: KeyShareRefusalCode;
+}
+
+/** Whether a refusal is one of the two encryption codes. */
+export function isEncryptionRefusal(refusal: Pick<KeyShareRefusal, "code">): boolean {
+	return refusal.code === "no_common_encryption" || refusal.code === "encryption_downgrade";
+}
+
+/** The `AgxNoCommonEncryptionError` family, by class or, for an error from a
+ * second copy of @nostr-agx/nostr, by name. */
+const NO_COMMON_ENCRYPTION_NAMES = new Set([
+	"AgxNoCommonEncryptionError",
+	"AgxEncryptionDowngradeError",
+	"AgxEncryptionRecordUnavailableError",
+]);
+
+function encryptionRefusalCode(err: unknown): KeyShareRefusalCode | null {
+	if (err instanceof AgxEncryptionDowngradeError) {
+		return "encryption_downgrade";
+	}
+	if (err instanceof AgxNoCommonEncryptionError) {
+		return "no_common_encryption";
+	}
+	if (err instanceof Error && NO_COMMON_ENCRYPTION_NAMES.has(err.name)) {
+		return err.name === "AgxEncryptionDowngradeError" ? "encryption_downgrade" : "no_common_encryption";
+	}
+	return null;
 }
 
 export interface ShareRoomKeyResult {
@@ -135,9 +174,10 @@ export async function shareRoomKey(params: {
 	 * `nip44`. A host with a `NostrTransport` passes its `wrapRumorFor`, so a
 	 * share gets the scheme a message to that member would (hybrid included),
 	 * and is refused where a message would be: a thrown
-	 * `AgxNoCommonEncryptionError` (or a kind of it) puts that member in
-	 * `refused` with the error's own fixed text, and nothing is published to
-	 * it. Any other error is thrown. */
+	 * `AgxNoCommonEncryptionError` (or a kind of it, known by class or name)
+	 * puts that member in `refused` with the error's own fixed text and an
+	 * encryption `code`, and nothing is published to it. Any other error is
+	 * thrown. */
 	wrap?: (rumor: Rumor, recipientPubkey: string, nowSec: number) => Promise<Event>;
 	nowSec?: number;
 }): Promise<ShareRoomKeyResult> {
@@ -157,11 +197,11 @@ export async function shareRoomKey(params: {
 	for (const recipient of params.recipients) {
 		const hex = normalizePubkey(recipient);
 		if (!hex) {
-			refused.push({ recipient, pubkey: null, reason: "not a valid npub or hex pubkey" });
+			refused.push({ recipient, pubkey: null, reason: "not a valid npub or hex pubkey", code: "invalid_pubkey" });
 			continue;
 		}
 		if (!allowed.has(hex)) {
-			refused.push({ recipient, pubkey: hex, reason: "not on the room's member list" });
+			refused.push({ recipient, pubkey: hex, reason: "not on the room's member list", code: "not_member" });
 			continue;
 		}
 		const rumor = createKeyShareRumor({
@@ -177,8 +217,9 @@ export async function shareRoomKey(params: {
 				? await params.wrap(rumor, hex, nowSec)
 				: await wrapRumor({ signer: params.signer, rumor, recipientPubkey: hex, nowSec });
 		} catch (err) {
-			if (err instanceof AgxNoCommonEncryptionError) {
-				refused.push({ recipient, pubkey: hex, reason: err.message });
+			const code = encryptionRefusalCode(err);
+			if (code) {
+				refused.push({ recipient, pubkey: hex, reason: (err as Error).message, code });
 				continue;
 			}
 			throw err;

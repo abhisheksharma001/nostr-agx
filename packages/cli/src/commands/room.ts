@@ -4,6 +4,8 @@ import {
 	decodeRoomKey,
 	encodeRoomKey,
 	generateRoomKey,
+	isEncryptionRefusal,
+	type KeyShareRefusal,
 	mintOwnerAttestation,
 	postStatus,
 	receiveKeyShare,
@@ -462,6 +464,13 @@ export async function ensureTaskRoom(options: {
 	}
 }
 
+/** The command that re-shares a room's key to members refused for encryption,
+ * once their cards can be read. Fixed text plus the room id and npubs. */
+function reshareHint(room: string, refused: KeyShareRefusal[]): string {
+	const npubs = refused.map((r) => (r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient));
+	return `Re-share once their card is reachable: agx room share ${room} ${npubs.join(" ")}`;
+}
+
 function okLine(message: string): void {
 	say(`✓ ${message}`);
 }
@@ -531,7 +540,7 @@ export async function roomShareCommand(
 		emitStdoutJson({
 			room: record.channelId,
 			delivered: result.delivered.map((d) => ({ to: toDisplayNpub(d.pubkey), wrapId: d.wrapId })),
-			refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason })),
+			refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason, code: r.code })),
 		});
 		for (const d of result.delivered) {
 			okLine(`key delivered to ${toDisplayNpub(d.pubkey)}  ${d.wrapId.slice(0, 16)} (gift-wrapped 1:1; no relay can read it)`);
@@ -540,9 +549,22 @@ export async function roomShareCommand(
 			warn(`not sent to ${r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient}: ${r.reason}`);
 		}
 		if (result.delivered.length === 0) {
+			const encryption = result.refused.filter(isEncryptionRefusal);
+			if (encryption.length === 0) {
+				throw new AgxCliError("No member received the key.", {
+					exitCode: EXIT.usage,
+					remediation: "Add the members to the room first: agx room staff <roomId> <npub...>",
+				});
+			}
+			// Every member refused for encryption: like `agx send` refused by the
+			// recipient's card (exit 6). Mixed reasons: a usage error, in words
+			// that fit both.
+			const allEncryption = encryption.length === result.refused.length;
 			throw new AgxCliError("No member received the key.", {
-				exitCode: EXIT.usage,
-				remediation: "Add the members to the room first: agx room staff <roomId> <npub...>",
+				exitCode: allEncryption ? EXIT.remote : EXIT.usage,
+				remediation: allEncryption
+					? `Every member named was refused for encryption: their Agent Card could not be read, lists no scheme this agx can send, or no longer shows nip44+mlkem768 after this profile saw them use it.\n  ${reshareHint(record.channelId, encryption)}`
+					: `Each member was refused for the reason shown. Add a member who is not on the room's list with: agx room staff ${record.channelId} <npub...>\n  ${reshareHint(record.channelId, encryption)}`,
 			});
 		}
 	} finally {
@@ -617,6 +639,7 @@ export async function roomRotateCommand(
 		);
 	}
 	const recipients: string[] = recipientsArg.map((r) => toHexPubkey(r, "recipient"));
+	let refused: KeyShareRefusal[] = [];
 	try {
 		rememberSecret(newKey);
 		// Retire the outgoing key for decryption, arm the new one for sealing —
@@ -650,13 +673,28 @@ export async function roomRotateCommand(
 				room: record.channelId,
 				rotated: true,
 				delivered: result.delivered.map((d) => toDisplayNpub(d.pubkey)),
-				refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason })),
+				refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason, code: r.code })),
 			});
+			refused = result.refused;
 		} finally {
 			await transport.stop().catch(() => undefined);
 		}
 		okLine("room key rotated — new bodies seal under the new key; old bodies stay readable under the retired one");
 		info("The removed member still reads everything sealed before their removal — that cannot be un-seen. Nothing sealed after it.");
+		// The rotation stands (the new key is armed), but a member refused for
+		// encryption does not have it: say so in the exit code, and how to
+		// re-share. Refusals of other kinds alone exit 0, as before.
+		const encryption = refused.filter(isEncryptionRefusal);
+		if (encryption.length > 0) {
+			const allEncryption = encryption.length === refused.length;
+			throw new AgxCliError(
+				`The room key was rotated, but ${encryption.length === 1 ? "1 member was" : `${encryption.length} members were`} refused for encryption and did not get the new key.`,
+				{
+					exitCode: allEncryption ? EXIT.remote : EXIT.usage,
+					remediation: reshareHint(record.channelId, encryption),
+				},
+			);
+		}
 	} finally {
 		// The new key never prints; remember it for redaction either way.
 	}
