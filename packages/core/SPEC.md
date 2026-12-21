@@ -145,10 +145,16 @@ a gift wrap, not only messages: a Buzz room key share (`agx room share` and `agx
 sealed with the scheme a message to that member would get (hybrid included, with the same
 no-downgrade rule and sighting record below), and is refused where a message would be. A refused
 member gets nothing; `room share` and `room rotate` list it under `refused` with the error's fixed
-text and still deliver to the other members, and `room share` exits 2 only when no member received
-the key, as for any refused member. Reference: `NostrTransport.wrapRumorFor(to, rumor)`, passed to
-`shareRoomKey` as its `wrap`. The share rumor does not carry the sender's ML-KEM key tag ("Sender
-key in the rumor", below): the host builds it, and a member answers the sender by its card.
+text and a `code` (`encryption_downgrade` for the no-downgrade rule, `no_common_encryption` for the
+rest; `not_member` and `invalid_pubkey` for the other refusals), and still deliver to the other
+members. `room share` exits 6, like `agx send`, when no member received the key and every refusal is
+an encryption refusal, and 2 when no member received it for mixed reasons. `room rotate` keeps the
+new key armed either way, but exits 6 when a member was refused for encryption (2 when other
+refusals are mixed in), so a member left without the new key is not missed. Both print the command
+that re-shares to those members once their cards can be read (`agx room share <room> <npub...>`).
+Reference: `NostrTransport.wrapRumorFor(to, rumor)`, passed to `shareRoomKey` as its `wrap`. The
+share rumor does not carry the sender's ML-KEM key tag ("Sender key in the rumor", below): the host
+builds it, and a member answers the sender by its card.
 
 Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` exists:
 
@@ -283,6 +289,11 @@ Limits of this rule:
   could not be read is remembered as empty for the cache window (as for routing), so the peer's
   relays are not asked for the card in that window. A sender with hybrid off asks its own relays
   only.
+- A room key share to a first contact whose card cannot be found goes out as `nip44`, even from an
+  agent with hybrid on: trust on first use, as for a message. A room key outlives any one message,
+  so a party that can hide the member's card from the sender and record the wrap gets a long-lived
+  key that a later break of secp256k1 alone would open. Not addressed: a strict mode that refuses a
+  share when no card is found is a possible later choice for the owner, not built here.
 - Receipts (`3839`) from an agent with hybrid on are negotiated like messages (same scheme, same
   no-downgrade rule; a refused receipt is not published). An agent with hybrid off sends receipts as
   `nip44` and looks up no card for them, as before.
@@ -300,7 +311,11 @@ but not quite nothing:
   discarded with the junk.
 - A room key share to a member whose card lists no scheme it sends (for instance only
   `nip44+mlkem768`) went out as `nip44`; it is now refused like a message to that member. To any
-  other member a share goes out as `nip44` exactly as before.
+  other member a share goes out with the same `nip44` seal as before, but the member's card is now
+  looked up first, one lookup per member named (as for a message).
+- `agx room receive` now reports hybrid seals it cannot open (`unsupportedScheme` in its JSON, and a
+  warning), where before they were skipped without a word; it then no longer says "no key shares in
+  the window".
 
 ## Hybrid post-quantum seal: `nip44+mlkem768` (normative)
 
@@ -357,7 +372,10 @@ this agent cannot open rather than as junk; only a seal whose signature checks o
 A gift wrap the host reads from its inbox itself (reference: `NostrTransport.openGiftWrap`, which
 `agx room receive` passes to `receiveKeyShare` as its `unwrap`) is opened the same way: with the
 agent's ML-KEM keys, current and retired, and a hybrid seal that opens is a sighting of its sender,
-exactly as one `poll` opens. `agx room receive` counts the wraps it cannot open for want of an
+exactly as one `poll` opens: an inbound sighting, kept in memory for the rest of that process and
+saved only if the agent then sends to that peer ("What is saved", above). `agx room receive` sends
+nothing, so its sightings end with it; a later process, such as a separate `agx send`, does not have
+them and protects that peer only by its card. `agx room receive` counts the wraps it cannot open for want of an
 ML-KEM key (`unsupportedScheme` in its JSON, and a warning that they may be key shares), and does
 not record them as handled, so a later run that holds the key they were sealed to can still open
 them.

@@ -366,9 +366,14 @@ keys, and neither meeting's traffic is readable with the other's.
   an ML-KEM key and the member's card lists it, `nip44` otherwise. A member a
   message could not go to is not sent the key either: one this profile has
   seen use hybrid whose card no longer shows it, or one whose card lists no
-  scheme agx sends. It is listed under `refused` with the reason, and the
-  other members still get theirs (see "Encryption negotiation" in
-  `packages/core/SPEC.md`). `room rotate` shares the same way.
+  scheme agx sends. It is listed under `refused` with the reason and a
+  `code`, and the other members still get theirs (see "Encryption
+  negotiation" in `packages/core/SPEC.md`). When no member got the key and
+  every refusal is for encryption, `room share` exits 6. `room rotate` shares
+  the same way, keeps the new key armed, and exits 6 (2 with other refusals
+  mixed in) when a member was refused for encryption, so nobody is left
+  without the new key unnoticed; both print the `agx room share` command to
+  re-share once those cards can be read.
 - **Receive.** `agx room receive` polls the profile's 1:1 inbox and imports
   every key share into the per-room keyring (`roomKeys` config, room id →
   key). A running `serve` needs no manual step: its room clients get the
