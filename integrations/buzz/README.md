@@ -82,7 +82,12 @@ const client = new BuzzClient({ url, signer, roomCipher: keyring });
   AGX's encrypted 1:1 transport (NIP-59 gift wrap, kind 1059 around 3838) —
   no relay of either kind can read it. Only allowlisted (member) peers
   receive it, on BOTH ends; the key is never printed, never in argv, never
-  logged.
+  logged. By default a share is sealed with plain `nip44` and opened with the
+  signer alone; a host with a `NostrTransport` passes `wrap` (its
+  `wrapRumorFor`) and `unwrap` (over its `openGiftWrap`), so a share gets the
+  encryption a message to that member would (`nip44+mlkem768` included), a
+  member a message would be refused to lands in `refused`, and a hybrid share
+  opens with the host's ML-KEM keys. The `agx` CLI does this.
 - A client can ingest shares LIVE: pass `giftWraps` in `BuzzClientOptions`
   with the host's 1:1 transport injected as the `source` (the transport stays
   agnostic — it only reports unrouted gift-wrap rumors via its generic

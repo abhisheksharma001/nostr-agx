@@ -485,9 +485,11 @@ export interface RoomShareOptions {
 /**
  * Deliver a room's key to named members over the encrypted 1:1 transport
  * (NIP-59 gift wrap: kind 1059 around a kind 3838 rumor). The Buzz relay
- * never sees the key; neither does any other relay — the key is NIP-44
- * encrypted to each member's pubkey inside the seal, and the wrap is signed
- * by a one-time key.
+ * never sees the key; neither does any other relay — the key is encrypted to
+ * each member inside the seal with the scheme a message to that member would
+ * get (`nip44`, or `nip44+mlkem768` with hybrid on), and the wrap is signed
+ * by a one-time key. A member a message would be refused to is refused here
+ * too, by name, and the others still get theirs.
  *
  * Only the room's recorded members receive it: a recipient not on the member
  * list is refused loudly, with the reason named and no key mentioned. The key

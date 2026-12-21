@@ -140,6 +140,16 @@ on; callers show their own words for it and never the card's:
   shortening the message.
 - The gateway answers HTTP 409 with the error code `no_common_encryption`.
 
+Other rumors an agent seals. The rule covers a rumor the host builds itself and sends to one peer in
+a gift wrap, not only messages: a Buzz room key share (`agx room share` and `agx room rotate`) is
+sealed with the scheme a message to that member would get (hybrid included, with the same
+no-downgrade rule and sighting record below), and is refused where a message would be. A refused
+member gets nothing; `room share` and `room rotate` list it under `refused` with the error's fixed
+text and still deliver to the other members, and `room share` exits 2 only when no member received
+the key, as for any refused member. Reference: `NostrTransport.wrapRumorFor(to, rumor)`, passed to
+`shareRoomKey` as its `wrap`. The share rumor does not carry the sender's ML-KEM key tag ("Sender
+key in the rumor", below): the host builds it, and a member answers the sender by its card.
+
 Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` exists:
 
 - A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
@@ -288,6 +298,9 @@ but not quite nothing:
 - A validly signed hybrid seal addressed to it is still discarded, but is now counted and logged on
   its own ("this agent holds no ML-KEM key"), by poll and by the live listener, where before it was
   discarded with the junk.
+- A room key share to a member whose card lists no scheme it sends (for instance only
+  `nip44+mlkem768`) went out as `nip44`; it is now refused like a message to that member. To any
+  other member a share goes out as `nip44` exactly as before.
 
 ## Hybrid post-quantum seal: `nip44+mlkem768` (normative)
 
@@ -341,6 +354,15 @@ received by an agent that holds no ML-KEM key, is reported apart from junk (refe
 live listener) and then discarded, so no sender can make it be opened again on every poll. Any
 content starting `agx-hybrid-` counts as a hybrid scheme here, so a later version reads as a scheme
 this agent cannot open rather than as junk; only a seal whose signature checks out can get this far.
+A gift wrap the host reads from its inbox itself (reference: `NostrTransport.openGiftWrap`, which
+`agx room receive` passes to `receiveKeyShare` as its `unwrap`) is opened the same way: with the
+agent's ML-KEM keys, current and retired, and a hybrid seal that opens is a sighting of its sender,
+exactly as one `poll` opens. `agx room receive` counts the wraps it cannot open for want of an
+ML-KEM key (`unsupportedScheme` in its JSON, and a warning that they may be key shares), and does
+not record them as handled, so a later run that holds the key they were sealed to can still open
+them.
+`agx serve` gets key shares from the transport's own listener and poll, so it already opened
+hybrid shares this way.
 
 Sender key in the rumor (normative). A sender with hybrid on **MUST** put its own current ML-KEM-768
 `ek` in the rumor of every message, result and receipt it seals with `nip44+mlkem768`, as the tag

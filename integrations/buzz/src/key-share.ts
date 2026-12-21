@@ -17,9 +17,11 @@ import { decodeRoomKey, encodeRoomKey, ROOM_KEY_BYTES } from "./cipher.js";
  * A room key is generated OUTSIDE Buzz and must never reach the relay — not
  * the Buzz room relay, and not any other relay in the clear. The delivery is
  * AGX's existing point-to-point transport, NIP-59 gift wrap: the key rides a
- * kind-3838 rumor, NIP-44-encrypted into a kind-13 seal to the recipient, and
- * the seal into a one-time-keyed kind-1059 wrap. A relay of either kind sees
- * an opaque blob addressed to one pubkey; the Buzz relay sees nothing at all.
+ * kind-3838 rumor, encrypted into a kind-13 seal to the recipient, and the
+ * seal into a one-time-keyed kind-1059 wrap. The seal is NIP-44 by default;
+ * with the host transport's `wrap` it is whatever a message to that member
+ * would get (`nip44+mlkem768` included). A relay of either kind sees an
+ * opaque blob addressed to one pubkey; the Buzz relay sees nothing at all.
  *
  * The key share is NOT a task envelope: the rumor carries a
  * `room-key-share` discriminator tag and its content is a small JSON object,

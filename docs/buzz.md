@@ -361,7 +361,14 @@ keys, and neither meeting's traffic is readable with the other's.
   and no key mentioned. The key is never printed, never accepted in argv
   (read from the profile's per-room keyring, `AGX_ROOM_KEY`, the profile's
   `roomKey`, or stdin via `--key-stdin`), and never written to
-  `activity.jsonl` (NOS-1).
+  `activity.jsonl` (NOS-1). The seal is the one a message to that member
+  would get: `nip44+mlkem768` (hybrid post-quantum) when this profile holds
+  an ML-KEM key and the member's card lists it, `nip44` otherwise. A member a
+  message could not go to is not sent the key either: one this profile has
+  seen use hybrid whose card no longer shows it, or one whose card lists no
+  scheme agx sends. It is listed under `refused` with the reason, and the
+  other members still get theirs (see "Encryption negotiation" in
+  `packages/core/SPEC.md`). `room rotate` shares the same way.
 - **Receive.** `agx room receive` polls the profile's 1:1 inbox and imports
   every key share into the per-room keyring (`roomKeys` config, room id →
   key). A running `serve` needs no manual step: its room clients get the
@@ -371,7 +378,10 @@ keys, and neither meeting's traffic is readable with the other's.
   lands without a restart. Receiving is default-deny either way: a share
   from a peer not on THIS profile's allowlist is dropped, never stored,
   never echoed. A seen-wrap journal keeps the two-day inbox window from
-  re-importing a stale share over a rotation's fresh one.
+  re-importing a stale share over a rotation's fresh one. A hybrid-sealed
+  share opens with the profile's ML-KEM key (current or retired); a profile
+  without one counts such wraps as `unsupportedScheme` in the JSON and warns
+  that they may be key shares, and leaves them unopened.
 - **Rotate.** A member left (or must lose read access): the admin runs
   `agx room rotate <roomId> [remaining members…]`. A fresh key is made
   (or piped in with `--key-stdin`), armed for sealing, shared with the
