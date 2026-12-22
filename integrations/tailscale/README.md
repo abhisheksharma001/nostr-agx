@@ -217,7 +217,8 @@ is never logged.
   - Windows has not been tried.
 - **Environment.** The launcher gets `HOME` and the auth key, plus these when they are set and not
   empty: `USERPROFILE`, `SystemRoot`, `TMPDIR`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (upper and
-  lower case) and `TS_NO_LOGS_NO_SUPPORT`. Nothing else from your environment reaches it, including
+  lower case), `SSL_CERT_FILE` and `SSL_CERT_DIR` (where Go finds the certificate authority of a
+  proxy that re-signs TLS) and `TS_NO_LOGS_NO_SUPPORT`. Nothing else from your environment reaches it, including
   `TS_AUTHKEY`, `TS_AUTH_KEY` and `AGX_TAILSCALE_AUTH_KEY`. The key comes only from the `authKey`
   option: `startTailscaleRelayProxy()` reads `TS_AUTHKEY` and `AGX_TAILSCALE_AUTH_KEY` for you when
   `authKey` is omitted, `startBundledTailscale()` does not. Windows has not been tried.

@@ -18,9 +18,10 @@ const DEFAULT_TIMEOUT_MS = 120_000;
  * The only variables the launcher inherits from this process, when they are set:
  * where it lives (HOME; USERPROFILE and SystemRoot, which a Windows process
  * looks for, not tried on Windows), where it may write temporary files
- * (TMPDIR), the proxy a host sits behind (the HTTP_PROXY family, in both cases)
- * and Tailscale's own log setting. A proxy address that holds a login is not
- * passed on (see PROXY_ADDRESS_VARIABLES).
+ * (TMPDIR), the proxy a host sits behind (the HTTP_PROXY family, in both cases),
+ * the certificates to trust (SSL_CERT_FILE and SSL_CERT_DIR, which Go reads, for
+ * a proxy that re-signs TLS) and Tailscale's own log setting. A proxy address
+ * that holds a login is not passed on (see PROXY_ADDRESS_VARIABLES).
  */
 const INHERITED_ENV = [
 	"HOME",
@@ -33,6 +34,8 @@ const INHERITED_ENV = [
 	"http_proxy",
 	"https_proxy",
 	"no_proxy",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
 	"TS_NO_LOGS_NO_SUPPORT",
 ] as const;
 /**
