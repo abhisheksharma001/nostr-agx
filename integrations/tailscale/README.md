@@ -209,11 +209,13 @@ is never logged.
     slow to report its address; `main` has the same order, so this is not new). With
     the real launcher that window is the time it takes to join the tailnet. Delete `tailscale-runs/node-*`
     folders under `AGX_HOME` that no running `agx` uses.
-  - A `Ctrl-C` in a terminal reaches `agx serve` and the launcher it started together. If serve
-    sees the launcher end first, it starts to stop and prints the launcher notice; the signal that
-    reaches it a moment later is taken as that same `Ctrl-C`, so serve finishes the stop and exits
-    with status 5. A second signal ends it at once with status 130. If serve gets the signal first,
-    the launcher's end is not reported and serve exits 0.
+  - A `Ctrl-C` in a terminal reaches `agx serve` and the launcher it started together, and a
+    systemd stop sends `SIGTERM` to both. The launcher exits 0 on `SIGINT` and `SIGTERM`. If serve
+    sees the launcher end first with status 0, or ended by `SIGINT` or `SIGTERM`, it stops as it
+    does on a `Ctrl-C`, without the launcher notice; the signal that reaches it a moment later is
+    taken as that same stop, so serve finishes the stop and exits with status 0. A second signal
+    ends it at once with status 130. If serve gets the signal first, the launcher's end is not
+    reported and serve exits 0. A launcher that ends any other way is reported, and serve exits 5.
   - Windows has not been tried.
 - **Environment.** The launcher gets `HOME` and the auth key, plus these when they are set and not
   empty: `USERPROFILE`, `SystemRoot`, `TMPDIR`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (upper and
