@@ -288,7 +288,9 @@ export async function startTailscaleForProfile(
 		const { startTailscaleRelayProxy } = await loadTailscaleSdk();
 		const proxy = await startTailscaleRelayProxy(config);
 		if (options.onTailscaleExit) {
-			proxy.onExit(options.onTailscaleExit);
+			// A released SDK older than onExit (0.10.0 and before) returns a
+			// handle without it: run as before, with no exit watch.
+			proxy.onExit?.(options.onTailscaleExit);
 		}
 		if (!removeRunDir) {
 			return proxy;
