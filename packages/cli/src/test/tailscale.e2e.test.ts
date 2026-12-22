@@ -641,7 +641,7 @@ describe.skipIf(!posix)("agx send through Tailscale (built CLI)", () => {
 		const held = await serveHoldingATask();
 		try {
 			process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGINT");
-			await until(() => held.serve.errors().includes(LAUNCHER_NOTICE), 10_000);
+			await until(() => held.serve.output().includes("stopping"), 10_000);
 			// serve is now stopping, and waits for the task. The same Ctrl-C reaches it.
 			held.serve.child.kill("SIGINT");
 			await new Promise((r) => setTimeout(r, 1_500));
@@ -655,9 +655,9 @@ describe.skipIf(!posix)("agx send through Tailscale (built CLI)", () => {
 				new Promise<null>((resolve) => setTimeout(() => resolve(null), 20_000)),
 			]);
 			expect(run, "serve was still running 20 s after its task was released").not.toBeNull();
-			// The launcher ending is what started the stop, so that is the exit status.
-			expect(run!.code, `${run!.stdout}\n${run!.stderr}`).toBe(5);
-			expect(run!.stderr.split(LAUNCHER_NOTICE)).toHaveLength(2);
+			// The launcher exited 0 on the Ctrl-C: a normal stop, not a crash.
+			expect(run!.code, `${run!.stdout}\n${run!.stderr}`).toBe(0);
+			expect(run!.stderr).not.toContain(LAUNCHER_NOTICE);
 			expectTailscaleRunWasPerRunAndCleanedUp();
 		} finally {
 			await held.cleanUp();
@@ -669,7 +669,7 @@ describe.skipIf(!posix)("agx send through Tailscale (built CLI)", () => {
 		const held = await serveHoldingATask();
 		try {
 			process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGINT");
-			await until(() => held.serve.errors().includes(LAUNCHER_NOTICE), 10_000);
+			await until(() => held.serve.output().includes("stopping"), 10_000);
 			held.serve.child.kill("SIGINT");
 			await new Promise((r) => setTimeout(r, 1_000));
 			expect(
