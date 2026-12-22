@@ -6,6 +6,7 @@ import { sandbox } from "../../test/helpers.js";
 import {
 	controlUrlFor,
 	describeTailscaleExit,
+	isNormalTailscaleStop,
 	setTailscaleSdkLoaderForTests,
 	setTailscaleStarterForTests,
 	startTailscaleForProfile,
@@ -373,5 +374,23 @@ describe("describeTailscaleExit", () => {
 	it("names the exit code, or the signal when there is one", () => {
 		expect(describeTailscaleExit({ code: 7, signal: null })).toBe("exit code 7");
 		expect(describeTailscaleExit({ code: null, signal: "SIGKILL" })).toBe("signal SIGKILL");
+	});
+});
+
+describe("isNormalTailscaleStop", () => {
+	it("is a normal stop for exit code 0, SIGINT and SIGTERM", () => {
+		// The launcher catches SIGINT and SIGTERM and exits 0; a signal that lands
+		// before it does so ends it with that signal.
+		expect(isNormalTailscaleStop({ code: 0, signal: null })).toBe(true);
+		expect(isNormalTailscaleStop({ code: null, signal: "SIGINT" })).toBe(true);
+		expect(isNormalTailscaleStop({ code: null, signal: "SIGTERM" })).toBe(true);
+	});
+
+	it("is not for any other exit code or signal", () => {
+		expect(isNormalTailscaleStop({ code: 1, signal: null })).toBe(false);
+		expect(isNormalTailscaleStop({ code: 7, signal: null })).toBe(false);
+		expect(isNormalTailscaleStop({ code: null, signal: "SIGKILL" })).toBe(false);
+		expect(isNormalTailscaleStop({ code: null, signal: "SIGHUP" })).toBe(false);
+		expect(isNormalTailscaleStop({ code: null, signal: null })).toBe(false);
 	});
 });
