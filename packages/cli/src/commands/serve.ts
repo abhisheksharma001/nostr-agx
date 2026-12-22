@@ -49,7 +49,11 @@ import {
 	unservedTaskNote,
 } from "../lib/serve-tasks.js";
 import { FileSeenStore, loadState, updateState } from "../lib/state.js";
-import { describeTailscaleExit, type TailscaleExit } from "../lib/tailscale/index.js";
+import {
+	describeTailscaleExit,
+	isNormalTailscaleStop,
+	type TailscaleExit,
+} from "../lib/tailscale/index.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { RoomStore } from "../lib/store/room-store.js";
 import {
@@ -353,7 +357,8 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	refreshAllowed();
 
 	// A launcher that ends on its own leaves serve with no way to reach its
-	// relays, so serve stops with an error instead of idling. The notice can
+	// relays, so serve stops instead of idling: with an error, unless the
+	// launcher ended the way a Ctrl-C or a systemd stop ends it. The notice can
 	// arrive before the shutdown path below exists; `onLauncherExit` is set once
 	// it does.
 	let launcherExit: TailscaleExit | undefined;
@@ -1305,10 +1310,15 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		if (!launcherExit || draining) {
 			return;
 		}
+		stoppingBecauseLauncherEnded = true;
+		// A Ctrl-C or a systemd stop that reaches the launcher first is a normal stop.
+		if (isNormalTailscaleStop(launcherExit)) {
+			void shutdown();
+			return;
+		}
 		notice(
 			`The Tailscale launcher stopped on its own (${describeTailscaleExit(launcherExit)}), so agx serve can no longer reach its relays. Stopping; start it again to reconnect.`,
 		);
-		stoppingBecauseLauncherEnded = true;
 		void shutdown(EXIT.network);
 	};
 	if (launcherExit) {

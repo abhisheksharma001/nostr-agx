@@ -52,6 +52,16 @@ export function describeTailscaleExit(exit: TailscaleExit): string {
 	return exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code}`;
 }
 
+/**
+ * Whether the launcher ended the way a stop request ends it, not by crashing.
+ * It catches SIGINT and SIGTERM and exits 0, so a Ctrl-C or a systemd stop
+ * that reaches it first ends it with 0; a signal that lands before it catches
+ * them ends it with that signal.
+ */
+export function isNormalTailscaleStop(exit: TailscaleExit): boolean {
+	return exit.code === 0 || exit.signal === "SIGINT" || exit.signal === "SIGTERM";
+}
+
 /** Whether a command should use the profile's Tailscale integration. */
 export function tailscaleRequested(
 	profile: Profile,
