@@ -6,6 +6,7 @@ import { sandbox } from "../../test/helpers.js";
 import {
 	controlUrlFor,
 	describeTailscaleExit,
+	setTailscaleSdkLoaderForTests,
 	setTailscaleStarterForTests,
 	startTailscaleForProfile,
 	tailscaleRelayProxyForProfile,
@@ -330,6 +331,41 @@ describe("startTailscaleForProfile launcher exit", () => {
 		expect(handle.url).toBe(PROXY_URL);
 		await handle.stop();
 		expect(onTailscaleExit).not.toHaveBeenCalled();
+	});
+
+	it("starts with an SDK release whose handle has no onExit, keeping the node and its dir", async () => {
+		// @nostr-agx/tailscale 0.10.0 returns { url, stop } with no onExit.
+		const real = await import("@nostr-agx/tailscale");
+		let dir: string | undefined;
+		let stopped = 0;
+		const restoreLoader = setTailscaleSdkLoaderForTests(async () => ({
+			...real,
+			startTailscaleRelayProxy: async (config) => {
+				dir = config?.stateDir;
+				const oldHandle = {
+					url: PROXY_URL,
+					stop: async () => {
+						stopped += 1;
+					},
+				};
+				return oldHandle as unknown as Awaited<
+					ReturnType<typeof real.startTailscaleRelayProxy>
+				>;
+			},
+		}));
+		try {
+			const handle = await startTailscaleForProfile("default", effectiveProfile("default"), {
+				onTailscaleExit: vi.fn(),
+			});
+			expect(handle.url).toBe(PROXY_URL);
+			expect(existsSync(dir!)).toBe(true);
+			expect(stopped).toBe(0);
+			await handle.stop();
+			expect(stopped).toBe(1);
+			expect(existsSync(dir!)).toBe(false);
+		} finally {
+			restoreLoader();
+		}
 	});
 });
 
