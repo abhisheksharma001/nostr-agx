@@ -1315,6 +1315,50 @@ describe("a proxy variable that holds a login", () => {
 	});
 });
 
+describe("the launcher's environment: certificate locations", () => {
+	// A proxy that re-signs TLS needs its own CA, which Go reads from these.
+	async function launcherSaw(
+		parent: Record<string, string | undefined>,
+	): Promise<Record<string, string>> {
+		const fake = await envDumpingBinary();
+		let proxy: Awaited<ReturnType<typeof startBundledTailscale>> | undefined;
+		try {
+			await withParentEnv(parent, async () => {
+				proxy = await startBundledTailscale({
+					binary: fake.path,
+					authKey: "tskey-auth-test-value",
+					timeoutMs: 5_000,
+				});
+			});
+			return await savedEnv(fake.envFile);
+		} finally {
+			await proxy?.stop();
+			await rm(fake.dir, { recursive: true, force: true });
+		}
+	}
+
+	it.skipIf(!posix)("passes SSL_CERT_FILE and SSL_CERT_DIR on, and still no other secret", async () => {
+		const env = await launcherSaw({
+			SSL_CERT_FILE: "/throwaway/proxy-ca.pem",
+			SSL_CERT_DIR: "/throwaway/certs:/throwaway/more-certs",
+			TS_AUTHKEY: "tskey-auth-throwaway-from-parent",
+			AGX_TAILSCALE_AUTH_KEY: "throwaway-agx-key-from-parent",
+			OPENAI_API_KEY: "throwaway-not-a-real-key",
+		});
+		expect(env.SSL_CERT_FILE).toBe("/throwaway/proxy-ca.pem");
+		expect(env.SSL_CERT_DIR).toBe("/throwaway/certs:/throwaway/more-certs");
+		expect(env.TS_AUTHKEY).toBe("tskey-auth-test-value");
+		expect(env).not.toHaveProperty("AGX_TAILSCALE_AUTH_KEY");
+		expect(env).not.toHaveProperty("OPENAI_API_KEY");
+	});
+
+	it.skipIf(!posix)("leaves them out when they are not set or empty", async () => {
+		const env = await launcherSaw({ SSL_CERT_FILE: "", SSL_CERT_DIR: undefined });
+		expect(env).not.toHaveProperty("SSL_CERT_FILE");
+		expect(env).not.toHaveProperty("SSL_CERT_DIR");
+	});
+});
+
 /** Run `run` while writes to this process's stderr are kept in `writes` instead of printed. */
 async function withStderrWrites<T>(run: (writes: string[]) => Promise<T>): Promise<T> {
 	const writes: string[] = [];
