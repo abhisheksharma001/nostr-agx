@@ -2,7 +2,8 @@ import type { Event } from "nostr-tools";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Every receive rule, broken one at a time, through every path that receives a
-// gift wrap. A rule that one path runs and another skips shows up here (#166).
+// gift wrap. A rule that one path runs and another skips shows up here (#166),
+// as a failure or as a test named KNOWN GAP.
 //
 // The relay is a stand-in for nostr-tools' client that hands over whatever it is
 // given, filter or not. A real client would itself drop bad signatures and
@@ -119,6 +120,16 @@ for (const path of ["direct", "poll", "listen"] as const) {
 	describe(`receive rules: ${path}`, () => {
 		for (const vector of VECTORS) {
 			const expected = vector[path];
+			if (typeof expected !== "string" && "gap" in expected) {
+				it(`${vector.name}: KNOWN GAP, delivered today (${expected.gap})`, async () => {
+					const event = vector.build();
+					expect(await PATHS[path](event)).toEqual({
+						delivered: 1,
+						discarded: [],
+					});
+				});
+				continue;
+			}
 			if (typeof expected !== "string") {
 				it.skip(`${vector.name} (n/a: ${expected.na})`, () => {});
 				continue;

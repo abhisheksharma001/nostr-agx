@@ -169,9 +169,17 @@ const receiptRumor = (content: string) => ({
  *  - "discard": not delivered, and reported as discarded (the host records it
  *    as seen), which is the designed end for a wrap that will never be accepted;
  *  - "ignore": not delivered and NOT reported, so nothing reaches the seen store;
- *  - `na`: the rule does not exist on this path, so there is nothing to assert.
+ *  - `na`: the rule does not exist on this path, so there is nothing to assert;
+ *  - `gap`: the rule applies to this path but the path does not enforce it
+ *    itself. The test asserts what happens TODAY (delivered), so it fails, and
+ *    this cell must be updated, when the check is added.
  */
-export type Expected = "deliver" | "discard" | "ignore" | { na: string };
+export type Expected =
+	| "deliver"
+	| "discard"
+	| "ignore"
+	| { na: string }
+	| { gap: string };
 
 export interface Vector {
 	name: string;
@@ -205,6 +213,18 @@ export const forgeContent = (genuine: Event): Event => ({
 	content: buildWrap().content,
 });
 
+/** Same id and signature as the genuine wrap, but claiming to have expired and
+ * carrying content that does not decrypt. A path that judges expiry or content
+ * before the signature would record the genuine wrap's id as seen (#166). */
+export const forgeExpired = (genuine: Event): Event => ({
+	...genuine,
+	tags: [
+		["p", ME],
+		["expiration", String(NOW - 1)],
+	],
+	content: buildWrap().content,
+});
+
 function all(expected: Expected) {
 	return { direct: expected, poll: expected, listen: expected };
 }
@@ -230,7 +250,7 @@ export const VECTORS: Vector[] = [
 		direct: { na: "unwrapRumor does not read the wrap's tags" },
 		poll: "ignore",
 		listen: {
-			na: "listenEvents has no check of its own; it relies on the REQ filter and nostr-tools' matchFilters",
+			gap: "listenEvents has no wrap p-tag check of its own; it relies on nostr-tools' matchFilters",
 		},
 	},
 	{
@@ -326,6 +346,12 @@ export const FORGERIES: {
 	{
 		name: "R0 wrap signature is wrong",
 		forge: forgeSignature,
+		order: "forged first",
+		direct: NO_WRAP_SIG,
+	},
+	{
+		name: "R0 spoofed past expiration under a genuine id",
+		forge: forgeExpired,
 		order: "forged first",
 		direct: NO_WRAP_SIG,
 	},
