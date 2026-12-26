@@ -144,6 +144,16 @@ export function buildWrap(breaks: Breaks = {}): Event {
 	return breaks.wrapSig ? badSignature(wrap) : wrap;
 }
 
+function receiptContent(): string {
+	return JSON.stringify(
+		buildReceiptPayload({
+			refEventId: "0".repeat(64),
+			contextId: "ctx",
+			status: "delivered",
+		}),
+	);
+}
+
 const receiptRumor = (content: string) => ({
 	kind: RECEIPT_KIND,
 	tags: [
@@ -203,18 +213,7 @@ export const VECTORS: Vector[] = [
 	{ name: "valid message", build: () => buildWrap(), ...all("deliver") },
 	{
 		name: "valid receipt",
-		build: () =>
-			buildWrap({
-				rumor: receiptRumor(
-					JSON.stringify(
-						buildReceiptPayload({
-							refEventId: "0".repeat(64),
-							contextId: "ctx",
-							status: "delivered",
-						}),
-					),
-				),
-			}),
+		build: () => buildWrap({ rumor: receiptRumor(receiptContent()) }),
 		...all("deliver"),
 	},
 	{
@@ -286,8 +285,16 @@ export const VECTORS: Vector[] = [
 		listen: "ignore",
 	},
 	{
-		name: "P1 rumor kind is neither message nor receipt",
+		name: "P1 message payload under another rumor kind",
 		build: () => buildWrap({ rumor: { kind: 1 } }),
+		direct: NO_ROUTING,
+		poll: "discard",
+		listen: "discard",
+	},
+	{
+		name: "P1 receipt payload under another rumor kind",
+		build: () =>
+			buildWrap({ rumor: { ...receiptRumor(receiptContent()), kind: 1 } }),
 		direct: NO_ROUTING,
 		poll: "discard",
 		listen: "discard",
