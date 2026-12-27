@@ -13,6 +13,7 @@ import { isIgnorableReceiptRumor, openMessageRumor, openReceiptRumor } from "./e
 import {
 	eventExpiration,
 	MAX_WRAP_BACKDATE_SEC,
+	meetsPowFloor,
 	unwrapRumor,
 	type UnwrappedRumor,
 } from "./giftwrap";
@@ -1067,6 +1068,15 @@ export async function listenEvents(
 								relay: url,
 								eventId: event.id,
 							});
+							return;
+						}
+						// Only after the check above, which proves the id.
+						if (!meetsPowFloor(event.id)) {
+							log.debug?.("AGX: live gift wrap under the proof-of-work floor", {
+								relay: url,
+								eventId: event.id,
+							});
+							await params.onDiscarded?.([event.id]);
 							return;
 						}
 						const expiration = eventExpiration(event);

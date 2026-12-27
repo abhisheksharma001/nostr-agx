@@ -204,6 +204,13 @@ function leadingZeroBits(hash: Uint8Array): number {
 	return bits;
 }
 
+/** Whether a wrap did the {@link AGX_POW_BITS} of work every sender owes, for a
+ * receiver to ask before it decrypts anything. `id` must be one already checked
+ * against the event's contents, or a sender could just claim a low hash. */
+export function meetsPowFloor(id: string): boolean {
+	return leadingZeroBits(hexToBytes(id)) >= AGX_POW_BITS;
+}
+
 /**
  * Mine `template` to `difficulty` leading zero bits by varying a NIP-13 nonce,
  * WITHOUT touching `created_at`. (nostr-tools' `minePow` re-stamps

@@ -50,6 +50,7 @@ import {
 import {
 	eventExpiration,
 	MAX_WRAP_BACKDATE_SEC,
+	meetsPowFloor,
 	type UnwrappedRumor,
 	unwrapRumor,
 } from "./giftwrap";
@@ -905,6 +906,14 @@ export class NostrTransport implements AgxTransport {
 		const now = nowSec();
 		for (const event of events) {
 			if (known.has(event.id)) {
+				continue;
+			}
+			// pollInbox has verified the event, so its id can be trusted here.
+			if (!meetsPowFloor(event.id)) {
+				this.logger?.debug?.("AGX: gift wrap under the proof-of-work floor", {
+					eventId: event.id,
+				});
+				discarded.push(event.id);
 				continue;
 			}
 			// NIP-40: a relay that has not purged an expired wrap yet may still
