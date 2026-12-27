@@ -75,13 +75,13 @@ function makeEvent(content = ""): RelayEvent {
 }
 
 describe("relay: a web page cannot reach it (B-38)", () => {
-	it.fails("known gap: refuses an upgrade that carries an Origin header, as a browser page sends", async () => {
+	it("refuses an upgrade that carries an Origin header, as a browser page sends", async () => {
 		const relay = await start();
 		// Any refusal will do (401 or 403), as will a connection that fails: it must not open.
 		expect(await attempt(relay.port, { Origin: "http://evil.example" })).not.toBe("opened");
 	});
 
-	it.fails("known gap: does not store an event sent on a connection that carries an Origin header", async () => {
+	it("does not store an event sent on a connection that carries an Origin header", async () => {
 		const relay = await start();
 		const event = makeEvent("from-a-web-page");
 		const socket = new WebSocket(`ws://127.0.0.1:${relay.port}`, { headers: { Origin: "http://evil.example" } });

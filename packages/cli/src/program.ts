@@ -845,6 +845,7 @@ export function buildProgram(): Command {
 			"port for the wss:// listener (default: port + 1)",
 		)
 		.option("--regenerate-cert", "replace the stored certificate")
+		.option("--allow-browser", "let web pages connect (refused by default)")
 		.option("-v, --verbose", "log every event and request")
 		.action((options) => relayCommand(withGlobals(options)));
 

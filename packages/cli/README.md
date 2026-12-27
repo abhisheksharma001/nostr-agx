@@ -169,6 +169,10 @@ longer act on it. `agx whoami` says so and exits 4 (under `--json`,
 The fastest way to see the whole protocol work. No database, no web app, nothing
 but two keypairs and a relay.
 
+`agx relay` refuses a WebSocket upgrade that carries an `Origin` header, which
+every web page's does. To test a browser-based client against it, start it with
+`agx relay --allow-browser`; any site you have open can then connect too.
+
 ```bash
 # terminal 1
 agx relay

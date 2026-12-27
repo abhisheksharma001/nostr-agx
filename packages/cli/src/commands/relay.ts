@@ -10,6 +10,7 @@ export interface RelayOptions {
 	tls?: boolean;
 	tlsPort?: string;
 	regenerateCert?: boolean;
+	allowBrowser?: boolean;
 }
 
 const KIND_NAMES: Record<number, string> = {
@@ -29,6 +30,7 @@ export async function relayCommand(options: RelayOptions): Promise<void> {
 
 	const relay = await startRelay({
 		port,
+		allowBrowser: options.allowBrowser === true,
 		...(cert
 			? { tls: { cert: cert.cert, key: cert.key, port: tlsPort } }
 			: {}),

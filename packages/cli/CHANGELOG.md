@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Security
+
+- `agx relay` refuses a WebSocket upgrade that carries an `Origin` header (403), so a web page open in a browser on this machine can no longer connect to it. Start it with `--allow-browser` to test a browser-based client. A client that is not a browser sends no `Origin` and is not affected.
+
 ### Added
 
 - `@nostr-agx/n8n-nodes-agx`: added the optional **Validate Against Skill Schema** (`validate`, off by default) option under `Task → Request → Options` to preflight payloads against the peer's advertised `inputSchema` before sending, surfacing `AgxInvalidInputError` as a `NodeOperationError` without publishing.

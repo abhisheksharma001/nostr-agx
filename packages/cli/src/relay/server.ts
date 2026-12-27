@@ -217,6 +217,8 @@ function matches(filter: Filter, ev: RelayEvent): boolean {
 
 export interface RelayOptions {
 	port?: number;
+	/** Accept a WebSocket upgrade that carries an `Origin` header, as every web page's does. */
+	allowBrowser?: boolean;
 	/** Also serve `wss://` on `tlsPort` using this key pair. */
 	tls?: { cert: string; key: string; port: number };
 	/** Called for every accepted event — powers `agx relay --verbose`. */
@@ -248,7 +250,12 @@ function attach(
 	subscriptions: Set<RelaySubscription>,
 	options: RelayOptions,
 ): WebSocketServer {
-	const wss = new WebSocketServer({ server });
+	const wss = new WebSocketServer({
+		server,
+		// A web page on any site can dial loopback, and its browser names the site in `Origin`.
+		verifyClient: ({ req }, done) =>
+			done(options.allowBrowser === true || req.headers.origin === undefined, 403),
+	});
 	// NIP-11: say what this relay is to a plain GET that asks for it. Any other plain
 	// request is left as it was. The `Access-Control-*` headers NIP-11 asks for are left
 	// out on purpose, so a page on another site cannot read the answer. A page that
