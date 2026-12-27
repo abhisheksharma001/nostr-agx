@@ -5,6 +5,7 @@
 ### Security
 
 - `agx relay` refuses a WebSocket upgrade that carries an `Origin` header (403), so a web page open in a browser on this machine can no longer connect to it. Start it with `--allow-browser` to test a browser-based client. A client that is not a browser sends no `Origin` and is not affected.
+- `agx relay` closes a connection that sends a frame over 128 KiB (close code 1009). Before, one frame could be 100 MiB.
 
 ### Added
 

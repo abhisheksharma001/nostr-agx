@@ -105,7 +105,7 @@ describe("relay: a web page cannot reach it (B-38)", () => {
 });
 
 describe("relay: resource limits (B-39)", () => {
-	it.fails("known gap: closes a connection that sends a 1 MiB frame, 16 times the largest AGX event", async () => {
+	it("closes a connection that sends a 1 MiB frame, 16 times the largest AGX event", async () => {
 		const relay = await start();
 		const socket = await connect(relay.port);
 		const closed = new Promise<number>((resolve) => socket.once("close", (code) => resolve(code)));
@@ -124,7 +124,7 @@ describe("relay: resource limits (B-39)", () => {
 		expect(await reply).toEqual(["OK", event.id, true, ""]);
 	});
 
-	it.fails("known gap: answers a REQ with 20,000 filter keys in under a second, with 400 events stored", async () => {
+	it("answers a REQ with 20,000 filter keys in under a second, with 400 events stored", async () => {
 		const relay = await start();
 		const socket = await connect(relay.port);
 		for (let i = 0; i < 400; i++) {

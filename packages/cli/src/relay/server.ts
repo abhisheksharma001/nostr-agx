@@ -238,6 +238,9 @@ export interface RunningRelay {
 	close: () => Promise<void>;
 }
 
+/** Largest frame accepted, twice the 64 KiB an AGX event may be. `ws` allows 100 MiB by default. */
+const MAX_FRAME_BYTES = 128 * 1024;
+
 interface RelaySubscription {
 	socket: WebSocket;
 	id: string;
@@ -252,6 +255,7 @@ function attach(
 ): WebSocketServer {
 	const wss = new WebSocketServer({
 		server,
+		maxPayload: MAX_FRAME_BYTES,
 		// A web page on any site can dial loopback, and its browser names the site in `Origin`.
 		verifyClient: ({ req }, done) =>
 			done(options.allowBrowser === true || req.headers.origin === undefined, 403),
@@ -269,6 +273,9 @@ function attach(
 	});
 	wss.on("connection", (socket) => {
 		const connectionSubscriptions = new Map<string, RelaySubscription>();
+		// Required: an oversized or malformed frame is an `error` on this socket, and one with no
+		// listener ends the process. `ws` closes the connection itself.
+		socket.on("error", () => {});
 		socket.on("close", () => {
 			for (const subscription of connectionSubscriptions.values()) {
 				subscriptions.delete(subscription);
