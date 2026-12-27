@@ -473,6 +473,40 @@ function saveNewIdentity(
 	}
 }
 
+/**
+ * `saveNewIdentity`, run after the profile's ML-KEM key was already replaced
+ * (B-146 order). If the save fails, the error also says that the old key is
+ * gone, which running the command again does not undo.
+ */
+function saveNewIdentityAfterMlKem(
+	profileName: string,
+	identity: IdentityFile,
+	options: IdentityOptions,
+	kind: SaveKind,
+	mlKemReplaced: boolean,
+): void {
+	try {
+		saveNewIdentity(profileName, identity, options, kind);
+	} catch (error) {
+		if (!mlKemReplaced) {
+			throw error;
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		throw new AgxCliError(
+			`${message}\nThe ML-KEM key of profile "${profileName}" was already replaced before this failed. The old key is gone: messages peers sealed to it can no longer be opened, and the identity that is still there now advertises the new key.`,
+			{
+				exitCode: error instanceof AgxCliError ? error.exitCode : EXIT.generic,
+				remediation: [
+					error instanceof AgxCliError ? error.remediation : null,
+					"Fix the cause above, then run the command again (same options) to finish.",
+				]
+					.filter((line): line is string => line !== null)
+					.join("\n  "),
+			},
+		);
+	}
+}
+
 export function identityNewCommand(options: IdentityOptions): void {
 	const profileName = resolveProfileName(options.profile);
 	if (identityExists(profileName) && !options.force) {
@@ -483,7 +517,7 @@ export function identityNewCommand(options: IdentityOptions): void {
 	// that stops between the two writes then leaves the old identity with a
 	// fresh key, never the new identity with the old one.
 	const mlKemReplaced = replaceMlKemKeyForNewIdentity(profileName);
-	saveNewIdentity(profileName, identity, options, "new");
+	saveNewIdentityAfterMlKem(profileName, identity, options, "new", mlKemReplaced);
 
 	heading("identity created");
 	kv("profile", profileName);
@@ -547,7 +581,7 @@ export async function identityImportCommand(
 	// Another identity than before: it must not advertise the old ML-KEM key.
 	// Replaced BEFORE the identity is saved, as in `identity new` (B-146).
 	const mlKemReplaced = previous !== identity.publicKey && replaceMlKemKeyForNewIdentity(profileName);
-	saveNewIdentity(profileName, identity, options, "import");
+	saveNewIdentityAfterMlKem(profileName, identity, options, "import", mlKemReplaced);
 	ok(`Imported identity ${identity.npub} into profile "${profileName}".`);
 	if (mlKemReplaced) {
 		ok("Replaced the ML-KEM key too (the old one stays with the old identity).");

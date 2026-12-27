@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bytesToHex, generateKeypair } from "@nostr-agx/nostr";
 import { agx, sandbox } from "../test/helpers.js";
@@ -89,6 +89,31 @@ describe("a stop between the identity write and the ML-KEM key write (B-146)", (
 			if (pubkey() !== oldPub) {
 				expect(mlKemSecret()).not.toBe(oldKey);
 			}
+		});
+	}
+
+	// Senior review should-fix (a): when the identity write fails after the key
+	// was replaced, the old ML-KEM key is gone. The error must say so, and say
+	// that running the command again finishes the change.
+	for (const command of [["import", "<next>", "--force"], ["new", "--force"]]) {
+		it(`identity ${command[0]} --force says the old ML-KEM key is gone when the identity write fails`, async () => {
+			const args = command.map((a) => (a === "<next>" ? bytesToHex(generateKeypair().secretKey) : a));
+			fail.next = "identity.json";
+			const run = await agx("identity", ...args);
+			expect(run.code).not.toBe(0);
+			expect(fail.next).toBeUndefined();
+			expect(run.stderr).toMatch(/ML-KEM key .*already replaced/);
+			expect(run.stderr).toMatch(/can no longer be opened/);
+			expect(run.stderr).toMatch(/[Rr]un the command again/);
+		});
+
+		it(`identity ${command[0]} --force adds nothing about the ML-KEM key when the profile has none`, async () => {
+			rmSync(mlKemKeyPath("default"));
+			const args = command.map((a) => (a === "<next>" ? bytesToHex(generateKeypair().secretKey) : a));
+			fail.next = "identity.json";
+			const run = await agx("identity", ...args);
+			expect(run.code).not.toBe(0);
+			expect(run.stderr).not.toMatch(/ML-KEM/);
 		});
 	}
 });
