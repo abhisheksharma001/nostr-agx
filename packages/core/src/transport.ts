@@ -113,6 +113,13 @@ export interface AgxTransport {
 		 * `undefined` means the transport could not determine the recipient's
 		 * endpoints — unknown, which is not the same as false. */
 		deliveredToPeer?: boolean;
+		/** Set only when the message was signed but did not publish (`ok`
+		 * false): sends THE SAME signed message again, with the same transport
+		 * event id, so a peer that already got a copy drops the second as a
+		 * duplicate. It never signs anew. Calling `publishMessage` again would
+		 * make a new message with a new id (and, on Nostr, new proof of work).
+		 * Absent when nothing was signed, and on a binding that cannot resend. */
+		republish?: () => Promise<{ ok: boolean }>;
 	}>;
 
 	/** Whether a message body of `text` survives this transport's wire limit AFTER

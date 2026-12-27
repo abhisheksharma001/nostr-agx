@@ -437,6 +437,9 @@ export class NostrTransport implements AgxTransport {
 		 * is not the same as false. This is the field that answers "will they
 		 * actually see it", as opposed to "did anything store it". */
 		deliveredToPeer?: boolean;
+		/** Set only when a signed message failed to publish: sends the same
+		 * signed wrap again (see the core `AgxTransport.publishMessage`). */
+		republish?: () => Promise<{ ok: boolean }>;
 	}> {
 		const recipient = normalizePubkey(to);
 		if (!recipient) {
@@ -669,6 +672,63 @@ export class NostrTransport implements AgxTransport {
 		// NIP-65: route to the recipient's relays ∪ ours (best-effort, cached).
 		const { relays: peerRelays } = await peerRelaysLookup;
 		const targets = Array.from(new Set([...this.relays, ...peerRelays]));
+		const { published, deliveredToPeer } = await this.publishSigned(
+			recipient,
+			event,
+			targets,
+			peerRelays,
+		);
+
+		return {
+			// A publish that reached none of the recipient's relays is not a
+			// success, even though ours stored it. Deliberate behaviour change:
+			// this previously returned ok:true and the sender was told the message
+			// was delivered.
+			ok: published.ok && deliveredToPeer !== false,
+			// The RUMOR id, not the wrap's: it is what the peer's receipt will name
+			// in `refEventId`, and what they dedupe on if this is ever re-wrapped.
+			eventId: rumorId,
+			contextId: payload.contextId,
+			accepted: published.accepted,
+			total: targets.length,
+			errors: published.errors,
+			rejected: published.rejected,
+			deliveredToPeer,
+			// NOS-9: a failed send can be tried again with THESE signed bytes, to
+			// the same relays, judged the same way. Calling `publishMessage` again
+			// instead would build a new wrap: a new event id the peer cannot dedupe,
+			// and new proof of work.
+			...(published.ok && deliveredToPeer !== false
+				? {}
+				: {
+						republish: async () => {
+							const again = await this.publishSigned(
+								recipient,
+								event,
+								targets,
+								peerRelays,
+							);
+							return {
+								ok: again.published.ok && again.deliveredToPeer !== false,
+							};
+						},
+					}),
+		};
+	}
+
+	/** Publish an already-signed message wrap to `targets` and judge whether the
+	 * recipient can read it (`deliveredToPeer`). Shared by `publishMessage` and
+	 * the `republish` it hands back, so a resend is judged exactly like the
+	 * first send. */
+	private async publishSigned(
+		recipient: string,
+		event: Event,
+		targets: string[],
+		peerRelays: string[],
+	): Promise<{
+		published: Awaited<ReturnType<typeof publishToRelays>>;
+		deliveredToPeer: boolean | undefined;
+	}> {
 		const published = await publishToRelays(
 			targets,
 			event,
@@ -757,22 +817,7 @@ export class NostrTransport implements AgxTransport {
 			);
 		}
 
-		return {
-			// A publish that reached none of the recipient's relays is not a
-			// success, even though ours stored it. Deliberate behaviour change:
-			// this previously returned ok:true and the sender was told the message
-			// was delivered.
-			ok: published.ok && deliveredToPeer !== false,
-			// The RUMOR id, not the wrap's: it is what the peer's receipt will name
-			// in `refEventId`, and what they dedupe on if this is ever re-wrapped.
-			eventId: rumorId,
-			contextId: payload.contextId,
-			accepted: published.accepted,
-			total: targets.length,
-			errors: published.errors,
-			rejected: published.rejected,
-			deliveredToPeer,
-		};
+		return { published, deliveredToPeer };
 	}
 
 	/** The result of a send refused because the peer lists no scheme this sender

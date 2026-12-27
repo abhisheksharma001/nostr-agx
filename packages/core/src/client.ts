@@ -279,6 +279,9 @@ const DEFAULT_MAX_RESTORED_REQUESTS = 256;
 const DEFAULT_MAX_PENDING_TASK_INPUTS = 32;
 const DEFAULT_MAX_INPUT_TIMEOUT_MS = 5 * 60_000;
 const MAX_QUEUED_TASK_RUNS = 100;
+/** NOS-9: waits before each resend of a task result that did not publish. The
+ * resend is the same signed message (`republish`), never a new one. */
+const RESULT_RETRY_DELAYS_MS = [1_000, 4_000, 16_000];
 /** How many requests' peers are remembered after the requests finish, to
  * recognise a late `working` update (oldest forgotten first). */
 const MAX_REMEMBERED_REQUESTS = 1024;
@@ -490,6 +493,8 @@ export class AgxClient {
 	private readonly requestSends = new Set<Promise<void>>();
 	/** Genuine results whose record is being removed, until the request is settled. */
 	private readonly resultRemovals = new Set<Promise<void>>();
+	/** Cancels for task results waiting to be resent; `stop()` runs them. */
+	private readonly resultRetries = new Set<() => void>();
 	private cursor: number;
 	private pollTimer?: ReturnType<typeof setTimeout>;
 	private transportRetained = false;
@@ -1702,6 +1707,9 @@ export class AgxClient {
 		for (const queued of this.queuedTaskRuns.splice(0)) {
 			queued.cancel();
 		}
+		for (const cancel of [...this.resultRetries]) {
+			cancel();
+		}
 		if (this.pollTimer) {
 			clearTimeout(this.pollTimer);
 			this.pollTimer = undefined;
@@ -2589,20 +2597,82 @@ export class AgxClient {
 			};
 			text = encodeTaskEnvelope(env);
 		}
-		const sent = await this.transport
-			.publishMessage(to, {
-				text,
-				contextId: taskId,
-				contentType: TASK_CONTENT_TYPE,
-			})
-			.catch((e) => {
-				this.log.error?.("AGX: failed to publish task result", {
-					taskId,
-					error: String(e),
+		const sent: { ok: boolean; republish?: () => Promise<{ ok: boolean }> } =
+			await this.transport
+				.publishMessage(to, {
+					text,
+					contextId: taskId,
+					contentType: TASK_CONTENT_TYPE,
+				})
+				.catch((e) => {
+					this.log.error?.("AGX: failed to publish task result", {
+						taskId,
+						error: String(e),
+					});
+					return { ok: false };
 				});
-				return { ok: false };
-			});
+		// The task has run: a terminal result that did not go out is resent. An
+		// unsent input request is reported to the waiting handler instead.
+		if (!sent.ok && result.status !== "input-required") {
+			this.resendResult(to, taskId, sent.republish);
+		}
 		return sent.ok;
+	}
+
+	/** NOS-9: resend a terminal result that did not publish, after 1 s, 4 s and
+	 * 16 s, through the transport's `republish`: the SAME signed message, so the
+	 * same event id and no new proof of work. Runs in the background, so the
+	 * task's slot is free meanwhile; `stop()` cancels it. Logs "ran but not
+	 * delivered" once, when it gives up or is stopped. */
+	private resendResult(
+		to: string,
+		taskId: string,
+		republish: (() => Promise<{ ok: boolean }>) | undefined,
+	): void {
+		const notDelivered = (reason: string) =>
+			this.log.error?.("AGX: task ran but not delivered", {
+				taskId,
+				to,
+				reason,
+			});
+		if (!republish) {
+			notDelivered("publish failed and the transport cannot resend it");
+			return;
+		}
+		if (this.stopping) {
+			notDelivered("client stopped");
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cancel = () => {
+			clearTimeout(timer);
+			this.resultRetries.delete(cancel);
+			notDelivered("client stopped");
+		};
+		const attempt = (tries: number) => {
+			if (tries >= RESULT_RETRY_DELAYS_MS.length) {
+				this.resultRetries.delete(cancel);
+				notDelivered(`publish failed ${tries + 1} times`);
+				return;
+			}
+			timer = setTimeout(async () => {
+				const again = await republish().catch((e) => {
+					this.log.warn?.("AGX: resending a task result failed", {
+						taskId,
+						error: String(e),
+					});
+					return { ok: false };
+				});
+				if (!this.resultRetries.has(cancel)) return; // stopped meanwhile
+				if (again.ok) {
+					this.resultRetries.delete(cancel);
+					return;
+				}
+				attempt(tries + 1);
+			}, RESULT_RETRY_DELAYS_MS[tries]);
+		};
+		this.resultRetries.add(cancel);
+		attempt(0);
 	}
 
 	private async resolvePending(
