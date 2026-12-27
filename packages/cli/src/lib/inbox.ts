@@ -1,4 +1,4 @@
-import { type AgxIncomingMessage, type AgxIncomingReceipt, type AgxTransport, TASK_CONTENT_TYPE } from "@nostr-agx/core";
+import { type AgxIncomingMessage, type AgxIncomingReceipt, type AgxLogger, type AgxTransport, TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import kleur from "kleur";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
 import { effectiveProfile } from "./config.js";
@@ -123,6 +123,30 @@ function receiptSeenTime(incoming: AgxIncomingReceipt, now: Date): string {
 	return read <= Date.parse(sent) + CLOCK_SKEW_SEC * 1000 ? new Date(read).toISOString() : sent;
 }
 
+/** Failed sends after which a queued `read` receipt is dropped. */
+const MAX_RECEIPT_ATTEMPTS = 3;
+/** Longest one call spends sending, so a relay that does not answer cannot hold up the poll. */
+const RECEIPT_SEND_BUDGET_MS = 2_000;
+
+/** Whether `publish` succeeded within `ms`. A late result is ignored: a repeat receipt does no harm. */
+async function publishedWithin(publish: () => Promise<{ ok: boolean }>, ms: number): Promise<boolean> {
+	let timer: NodeJS.Timeout | undefined;
+	const timedOut = new Promise<boolean>((resolve) => {
+		timer = setTimeout(resolve, ms, false);
+	});
+	const sent = Promise.resolve()
+		.then(publish)
+		.then(
+			(result) => result.ok,
+			() => false,
+		);
+	try {
+		return await Promise.race([sent, timedOut]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
  * Sends the queued `read` receipts. For the process that holds the profile lock
  * and has a connected transport. The setting and the allowlist are checked now,
@@ -130,7 +154,9 @@ function receiptSeenTime(incoming: AgxIncomingReceipt, now: Date): string {
  * dropped for good.
  *
  * Each entry leaves the queue, on disk, before it is published, so a crash loses
- * a receipt rather than sending it twice. A publish that fails puts it back.
+ * a receipt rather than sending it twice. A publish that fails or is too slow
+ * puts it back, until {@link MAX_RECEIPT_ATTEMPTS}. A peer that will not parse
+ * is dropped at once. What the time budget does not reach stays for the next run.
  */
 export async function sendOwedReadReceipts(options: {
 	profileName: string;
@@ -138,8 +164,9 @@ export async function sendOwedReadReceipts(options: {
 	transport: Pick<AgxTransport, "publishReceipt">;
 	/** Hex pubkeys on the allowlist. */
 	allowed: ReadonlySet<string>;
+	logger?: AgxLogger;
 }): Promise<void> {
-	const { store, transport, allowed } = options;
+	const { store, transport, allowed, logger } = options;
 	const queued = store.owedReadReceipts();
 	if (queued.length === 0) {
 		return;
@@ -150,7 +177,11 @@ export async function sendOwedReadReceipts(options: {
 	} catch {
 		return;
 	}
+	const deadline = Date.now() + RECEIPT_SEND_BUDGET_MS;
 	for (const owed of queued) {
+		if (Date.now() >= deadline) {
+			return;
+		}
 		if (!store.takeReadReceipt(owed.id)) {
 			continue;
 		}
@@ -158,25 +189,36 @@ export async function sendOwedReadReceipts(options: {
 		if (!on) {
 			continue;
 		}
-		let published = false;
+		let to: string;
 		try {
-			const to = toHexPubkey(owed.peer, "peer");
-			if (!allowed.has(to)) {
-				continue;
-			}
-			({ ok: published } = await transport.publishReceipt(to, {
-				refEventId: owed.id,
-				contextId: owed.contextId,
-				status: "read",
-				readAt: owed.readAt,
-			}));
+			to = toHexPubkey(owed.peer, "peer");
 		} catch {
-			// Kept below for the next run.
+			logger?.debug?.(`read receipt for ${owed.id} dropped: unreadable peer`);
+			continue;
 		}
-		if (!published) {
-			store.oweReadReceipt(owed);
-			store.flush();
+		if (!allowed.has(to)) {
+			continue;
 		}
+		const published = await publishedWithin(
+			() =>
+				transport.publishReceipt(to, {
+					refEventId: owed.id,
+					contextId: owed.contextId,
+					status: "read",
+					readAt: owed.readAt,
+				}),
+			deadline - Date.now(),
+		);
+		if (published) {
+			continue;
+		}
+		const attempts = (owed.attempts ?? 0) + 1;
+		if (attempts >= MAX_RECEIPT_ATTEMPTS) {
+			logger?.debug?.(`read receipt for ${owed.id} dropped after ${attempts} failed sends`);
+			continue;
+		}
+		store.oweReadReceipt({ ...owed, attempts });
+		store.flush();
 	}
 }
 

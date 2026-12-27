@@ -87,7 +87,7 @@ export async function createAgxSync(options: {
 					options.store.flush();
 					seen.flush();
 					updateState(options.profileName, { cursor, lastPumpAt: new Date().toISOString() });
-					await sendOwedReadReceipts({ ...options, transport });
+					await sendOwedReadReceipts({ ...options, transport, logger });
 				} finally {
 					pulling = false;
 				}

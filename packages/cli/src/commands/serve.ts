@@ -1295,7 +1295,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			seen.holdFor(state.cursor);
 			persist();
 			// After persist, which picks up what `thread --mark-read` queued meanwhile.
-			await sendOwedReadReceipts({ profileName, store, transport, allowed });
+			await sendOwedReadReceipts({ profileName, store, transport, allowed, logger });
 		} catch (error) {
 			say(
 				kleur.red(

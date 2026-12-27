@@ -493,7 +493,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					}
 					seen.holdFor(cursor);
 					persist();
-					await sendOwedReadReceipts({ profileName: name, store, transport, allowed });
+					await sendOwedReadReceipts({ profileName: name, store, transport, allowed, logger: options.logger });
 					lastPollAt = Date.now();
 					if (result.complete) {
 						if (relayWarnedAt !== null) {

@@ -70,12 +70,17 @@ export const OWED_RECEIPTS_FILE = "owed-receipts.json";
 /** Ids of task-labelled messages, stored or held. They never get a `read` receipt. */
 export const TASK_MESSAGES_FILE = "task-messages.json";
 
+/** Most `read` receipts kept queued; the oldest is dropped first. */
+const MAX_OWED_RECEIPTS = 500;
+
 const owedSchema = z.object({
 	/** The message that was read. */
 	id: z.string(),
 	peer: z.string(),
 	contextId: z.string(),
 	readAt: z.iso.datetime(),
+	/** Sends that have failed so far. */
+	attempts: z.number().int().optional(),
 });
 
 export type OwedReadReceipt = z.infer<typeof owedSchema>;
@@ -574,6 +579,12 @@ export class MessageStore {
 
 	oweReadReceipt(owed: OwedReadReceipt): void {
 		this.owed.set(owed.id, owed);
+		for (const id of this.owed.keys()) {
+			if (this.owed.size <= MAX_OWED_RECEIPTS) {
+				break;
+			}
+			this.owed.delete(id);
+		}
 		this.owedDirty = true;
 	}
 
