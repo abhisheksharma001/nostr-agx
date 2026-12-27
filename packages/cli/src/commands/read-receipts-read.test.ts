@@ -3,6 +3,7 @@
  * relay. Alice marks a thread read; nothing is sent then. Her next connected
  * run sends the queued receipt, once.
  */
+import { TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import { NostrTransport } from "@nostr-agx/nostr";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectiveProfile } from "../lib/config.js";
@@ -11,6 +12,7 @@ import { startGateway } from "../lib/gateway/gateway.js";
 import { loadIdentity } from "../lib/identity.js";
 import { acquireLock } from "../lib/lock.js";
 import { toHexPubkey } from "../lib/peer.js";
+import { createTransport, makeLogger } from "../lib/transport.js";
 import { profileDir } from "../lib/paths.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { createAgxStore } from "../lib/ui/agx-store.js";
@@ -310,6 +312,45 @@ describe("queued read receipts, the edges", () => {
 		}
 		await setting("on");
 		const spy = spyPublish();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
+	});
+});
+
+describe("task messages get no read receipt", () => {
+	/** A task-labelled message no handler takes: it lands in the history like any other. */
+	async function sendTaskLabelled(): Promise<void> {
+		const transport = await createTransport(effectiveProfile("bob"), loadIdentity("bob"), makeLogger(false), {
+			profileName: "bob",
+		});
+		await transport.publishMessage(loadIdentity("alice").publicKey, {
+			text: "not a real envelope",
+			contentType: TASK_CONTENT_TYPE,
+			contextId: "task-thread",
+		});
+		await transport.stop();
+	}
+
+	it("stored from an allowed sender, then marked read", async () => {
+		await setting("on");
+		await sendTaskLabelled();
+		await runs["agx inbox"]!(spyPublish());
+		const spy = spyPublish();
+		await markRead("task-thread");
+		expect(inbound()[0]!.readAt).not.toBeNull();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
+	});
+
+	it("held first, released when the sender is allowed, then marked read", async () => {
+		await setting("on");
+		await ok("--profile", "alice", "identity", "deny", npub.bob);
+		await sendTaskLabelled();
+		await runs["agx inbox"]!(spyPublish());
+		await ok("--profile", "alice", "held", "allow", npub.bob);
+		const spy = spyPublish();
+		await markRead("task-thread");
+		expect(inbound()[0]!.readAt).not.toBeNull();
 		await runs["agx inbox"]!(spy);
 		expect(reads(spy)).toEqual([]);
 	});
