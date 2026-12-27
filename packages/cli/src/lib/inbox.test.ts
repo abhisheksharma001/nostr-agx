@@ -134,6 +134,30 @@ describe("collector", () => {
 		expect(c.receipts).toHaveLength(1);
 	});
 
+	it("shows the receipt's own send time, not the backdated wrap time", () => {
+		const c = collector();
+		c.onReceipt({
+			from: BOB_HEX,
+			eventId: "r3",
+			createdAt: 1_790_000_000,
+			sentAt: 1_790_100_000,
+			receipt: { refEventId: "unknown", status: "delivered" },
+		} as unknown as AgxIncomingReceipt);
+		expect(c.receipts[0]?.at).toBe(new Date(1_790_100_000 * 1000).toISOString());
+	});
+
+	it("uses the wrap time for a receipt that claims a send time in the future", () => {
+		const c = collector();
+		c.onReceipt({
+			from: BOB_HEX,
+			eventId: "r4",
+			createdAt: 1_790_000_000,
+			sentAt: Math.floor(NOW.getTime() / 1000) + 99_999,
+			receipt: { refEventId: "unknown", status: "delivered" },
+		} as unknown as AgxIncomingReceipt);
+		expect(c.receipts[0]?.at).toBe(new Date(1_790_000_000 * 1000).toISOString());
+	});
+
 	describe("says whether it counted a receipt", () => {
 		function receiptFor(from: string, refEventId: string): AgxIncomingReceipt {
 			return {
