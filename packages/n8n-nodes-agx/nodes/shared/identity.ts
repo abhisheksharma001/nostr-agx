@@ -1,7 +1,6 @@
 import type { AgxLogger } from "@nostr-agx/core";
 import {
 	type AgxSigner,
-	configureWebSocket,
 	hexToBytes,
 	localSigner,
 	NostrTransport,
@@ -15,6 +14,7 @@ import type {
 } from "n8n-workflow";
 import { nip19 } from "nostr-tools";
 import WebSocket from "ws";
+import { shown } from "./secrets";
 
 /**
  * The agent identity behind an "AGX Agent Identity" credential: the signer, the
@@ -86,11 +86,11 @@ export function parseRelays(input: string): string[] {
 		}
 		const protocol = urlProtocol(entry);
 		if (protocol === null) {
-			throw new Error(`"${entry}" is not a relay URL.`);
+			throw new Error(`"${shown(entry)}" is not a relay URL.`);
 		}
 		if (protocol !== "wss:" && protocol !== "ws:") {
 			throw new Error(
-				`Relay URLs start with wss:// (or ws:// for a local relay): "${entry}"`,
+				`Relay URLs start with wss:// (or ws:// for a local relay): "${shown(entry)}"`,
 			);
 		}
 		if (!relays.includes(entry)) {
@@ -122,13 +122,6 @@ export function identityFromCredentials(
 		org: optionalText(data.org),
 		nip05: optionalText(data.nip05),
 	};
-}
-
-/** Point nostr-tools at the bundled `ws`, as the CLI does. Not the runtime's
- * global WebSocket: Node.js 20 has none, and nothing stops this package being
- * installed into an n8n that runs on it. */
-export function useWebSocket(): void {
-	configureWebSocket(WebSocket);
 }
 
 export function createTransport(

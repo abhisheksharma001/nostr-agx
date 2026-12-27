@@ -123,6 +123,36 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
+describe("per-transport WebSocket injection", () => {
+	it("is passed to every relay dial", async () => {
+		class FakeWebSocket {}
+		const ws = FakeWebSocket;
+
+		await publishToRelays(["wss://a"], ev({ kind: MESSAGE_KIND }), undefined, ws);
+		await fetchByAuthor({
+			relays: ["wss://b"],
+			author: OTHER,
+			kinds: [MESSAGE_KIND],
+			ws,
+		});
+		await pollInbox({ relays: ["wss://c"], pubkey: ME, since: 0, ws });
+		await listenEvents(
+			undefined as never,
+			["wss://d"],
+			{ pubkey: ME, ws },
+			vi.fn(),
+		);
+
+		expect(connectRelay).toHaveBeenCalledTimes(4);
+		for (const call of connectRelay.mock.calls) {
+			expect(call[1]).toMatchObject({ websocketImplementation: ws });
+		}
+		expect(connectRelay.mock.calls[3]?.[1]).toMatchObject({
+			enableReconnect: true,
+		});
+	});
+});
+
 describe("listenEvents", () => {
 	it("subscribes once per relay for gift wraps addressed to the requested pubkey", async () => {
 		const callback = vi.fn();
@@ -1226,5 +1256,71 @@ describe("listenEvents refuses a replayed old gift wrap", () => {
 		expect(LIVE_WRAP_ACCEPT_WINDOW_SEC).toBeGreaterThanOrEqual(
 			MAX_WRAP_BACKDATE_SEC,
 		);
+	});
+
+	it("drops an event with an invalid signature before expiration, onDiscarded, or unwrapRumor", async () => {
+		const signer = signerSpy();
+		const onDiscarded = vi.fn();
+		const callback = vi.fn();
+		mockVerify.mockReturnValue(false);
+		responder = () => ({
+			events: [
+				ev({
+					id: "forged-wrap",
+					created_at: NOW_SEC,
+					tags: [
+						["p", ME],
+						["expiration", String(NOW_SEC - 10)],
+					],
+				}),
+			],
+			eose: true,
+		});
+		await listenEvents(
+			signer as never,
+			["wss://a"],
+			{ pubkey: ME, onDiscarded },
+			callback,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(mockVerify).toHaveBeenCalledTimes(1);
+		expect(signer.getPublicKey).not.toHaveBeenCalled();
+		expect(signer.nip44Decrypt).not.toHaveBeenCalled();
+		expect(onDiscarded).not.toHaveBeenCalled();
+		expect(callback).not.toHaveBeenCalled();
+	});
+
+	it("reuses the verified-id cache on live events while rejecting a tampered copy of the same id", async () => {
+		const signer = signerSpy();
+		const onDiscarded = vi.fn();
+		const sharedId = "cached-live-wrap-id";
+		responder = () => ({ events: [], eose: true });
+		await listenEvents(
+			signer as never,
+			["wss://a"],
+			{ pubkey: ME, onDiscarded },
+			vi.fn(),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const handler = subscriptionHandlers[0];
+		if (!handler) throw new Error("no live handler was registered");
+
+		mockVerify.mockReturnValue(true);
+		mockHash.mockReturnValue(sharedId);
+		await handler.onevent(ev({ id: sharedId, created_at: NOW_SEC }));
+		expect(mockVerify).toHaveBeenCalledTimes(1);
+		expect(signer.getPublicKey).toHaveBeenCalledTimes(1);
+
+		// A tampered event reusing the same id fails the hash check without calling verifyEvent again
+		// and does not poison onDiscarded or call the signer.
+		onDiscarded.mockClear();
+		mockHash.mockReturnValue("different-hash");
+		await handler.onevent(
+			ev({ id: sharedId, created_at: NOW_SEC, content: "tampered" }),
+		);
+		expect(mockVerify).toHaveBeenCalledTimes(1);
+		expect(signer.getPublicKey).toHaveBeenCalledTimes(1);
+		expect(onDiscarded).not.toHaveBeenCalled();
 	});
 });

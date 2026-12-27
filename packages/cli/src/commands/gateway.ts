@@ -11,6 +11,7 @@ import {
 	revokeGatewayKey,
 } from "../lib/gateway/keys.js";
 import { SubscriptionStore } from "../lib/gateway/subscriptions.js";
+import { neutralizeControls } from "../lib/inbound-lines.js";
 import { heading, info, json, kv, say, table, warn } from "../lib/output.js";
 import { makeLogger } from "../lib/transport.js";
 
@@ -26,6 +27,8 @@ export interface GatewayCommandOptions {
 	port?: string;
 	pollInterval?: string;
 	verbose?: boolean;
+	tailscale?: boolean;
+	withoutTailscale?: boolean;
 }
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -54,15 +57,20 @@ export async function gatewayCommand(options: GatewayCommandOptions): Promise<vo
 			`${GATEWAY_KEY_ENV} must be at least ${MIN_ENV_KEY_CHARS} characters, such as the output of: openssl rand -base64 32`,
 		);
 	}
+	const port = portOf(options.port);
 	const gateway = await startGateway({
 		profile: profileName,
 		host,
-		port: portOf(options.port),
+		port,
 		pollIntervalMs,
+		tailscale: options.tailscale,
+		withoutTailscale: options.withoutTailscale,
 		logger: makeLogger(options.verbose ?? false),
 		log: (line) => say(`${kleur.dim(new Date().toISOString())} ${line}`),
 	});
 
+	// Tailscale is transport-only: the SDK proxy is owned by the gateway's
+	// NostrTransport. The HTTP API itself stays on loopback.
 	heading("agx gateway");
 	kv("profile", profileName);
 	kv("npub", gateway.npub);
@@ -125,7 +133,7 @@ export function gatewayKeyListCommand(options: { profile?: string }): void {
 export function gatewayKeyRevokeCommand(id: string, options: { profile?: string }): void {
 	const profileName = resolveProfileName(options.profile);
 	if (!revokeGatewayKey(profileName, id)) {
-		throw new AgxCliError(`No gateway API key with id ${id}.`, {
+		throw new AgxCliError(`No gateway API key with id ${neutralizeControls(id)}.`, {
 			exitCode: EXIT.usage,
 			remediation: "List them with `agx gateway key list`.",
 		});

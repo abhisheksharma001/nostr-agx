@@ -1,6 +1,6 @@
 import { AgxPublicError } from "@nostr-agx/core";
 import { localSigner, MAX_WRAP_BACKDATE_SEC, NostrTransport, toNpub } from "@nostr-agx/nostr";
-import { useWebSocketImplementation } from "nostr-tools/relay";
+import WebSocket from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Agx } from "../nodes/Agx/Agx.node";
 import { testAgxCredential } from "../nodes/shared/credential-test";
@@ -179,6 +179,69 @@ describe("AGX node: Task → Request", () => {
 			/Acme Finance does not advertise "payroll.run"/,
 		);
 	});
+
+	it("fails fast without sending when Validate Against Skill Schema rejects the payload", async () => {
+		const n8nAgent = newAgent(relay);
+		const reviewer = newAgent(relay);
+		let handlerCalls = 0;
+		const peer = await peerClient(relay, reviewer, {
+			authorize: "accept-all",
+			identity: { org: "Schema Peer" },
+		});
+		peer.handle(
+			"invoice.typed",
+			(task) => {
+				handlerCalls += 1;
+				return { ok: true, received: task.payload };
+			},
+			{
+				description: "Typed invoice check",
+				inputSchema: {
+					type: "object",
+					properties: { amount: { type: "number", minimum: 1 } },
+					required: ["amount"],
+					additionalProperties: false,
+				},
+			},
+		);
+		await peer.start({ pollIntervalMs: 250 });
+
+		const badCtx = executeContext({
+			credentials: n8nAgent.credentials,
+			params: () => ({
+				resource: "task",
+				operation: "request",
+				peer: toNpub(reviewer.publicKey),
+				capability: "invoice.typed",
+				payload: JSON.stringify({ amount: "not-a-number" }),
+				options: { validate: true, timeout: 20 },
+			}),
+		});
+		await expect(execute(new Agx(), badCtx)).rejects.toThrow(
+			/does not match npub1.*'s input schema for "invoice\.typed"/,
+		);
+		expect(handlerCalls).toBe(0);
+
+		const goodCtx = executeContext({
+			credentials: n8nAgent.credentials,
+			params: () => ({
+				resource: "task",
+				operation: "request",
+				peer: toNpub(reviewer.publicKey),
+				capability: "invoice.typed",
+				payload: JSON.stringify({ amount: 42 }),
+				options: { validate: true, timeout: 20 },
+			}),
+		});
+		const [out] = await execute(new Agx(), goodCtx, [peer]);
+		expect(out[0].json).toMatchObject({
+			peer: toNpub(reviewer.publicKey),
+			capability: "invoice.typed",
+			status: "completed",
+			output: { ok: true, received: { amount: 42 } },
+		});
+		expect(handlerCalls).toBe(1);
+	});
 });
 
 describe("AGX node: Task → Request, guarded", () => {
@@ -269,6 +332,7 @@ describe("AGX node: Message → Send", () => {
 		const transport = await NostrTransport.create({
 			signer: localSigner(reader.secretKey),
 			relays: [relayUrl(relay)],
+			ws: WebSocket,
 		});
 		const msg = await waitFor(async () => {
 			const res = await transport.poll({ since: 0 });
@@ -463,11 +527,10 @@ describe("AGX node: Agent", () => {
 		peer.handle("x.y", () => ({}));
 		await peer.start({ pollIntervalMs: 0 });
 		await peer.stop();
-		// Node.js 20 in a fresh process: no global WebSocket, and nothing has
-		// pointed nostr-tools at `ws` yet.
+		// Node.js 20 in a fresh process: no global WebSocket. Each AGX call
+		// injects its own `ws` implementation, so no global setup is needed.
 		const global = globalThis as { WebSocket?: unknown };
 		const original = global.WebSocket;
-		useWebSocketImplementation(undefined);
 		delete global.WebSocket;
 		try {
 			const ctx = executeContext({

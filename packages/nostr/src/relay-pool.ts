@@ -16,6 +16,7 @@ import {
 	unwrapRumor,
 	type UnwrappedRumor,
 } from "./giftwrap";
+import type { WebSocketImpl } from "./ws";
 
 /**
  * Ids whose signature has already checked out in this process, oldest first.
@@ -49,10 +50,33 @@ function verifiedOnce(event: Event): boolean {
 }
 
 /**
- * Relay pool: short-lived connections for poll/publish/discovery. WebSocket is
- * configured once by the transport via `configureWebSocket`. A logger is injected
- * (default no-op). NIP-42 AUTH is auto-answered when a signer is supplied.
+ * Relay pool: short-lived connections for poll/publish/discovery. The owning
+ * transport passes its WebSocket implementation on every call, so two transports
+ * in one process can use different network paths (for example only one proxied
+ * through Tailscale). A logger is injected (default no-op). NIP-42 AUTH is
+ * auto-answered when a signer is supplied.
  */
+/** nostr-tools 2.25 accepts `websocketImplementation` at runtime but omits it
+ * from `Relay`'s narrowed option type. `AbstractRelay` is fully typed, but the
+ * whole pool already uses `Relay`; add the field back locally. */
+type RelayConnectOptions = NonNullable<Parameters<typeof Relay.connect>[1]> & {
+	websocketImplementation?: WebSocketImpl;
+};
+
+/** Select a dial path per relay. A transport with a remote-DNS proxy uses its
+ * normal WebSocket for operator relays and a pinned-DNS one for peer relays. */
+export type RelayWebSocketSelector = (url: string) => WebSocketImpl | undefined;
+
+function connectRelay(
+	url: string,
+	ws: WebSocketImpl | undefined,
+	options: RelayConnectOptions = {},
+): Promise<Relay> {
+	return Relay.connect(
+		url,
+		ws ? { ...options, websocketImplementation: ws } : options,
+	);
+}
 
 /** Per-op timeout budget — applied to the connect, to each REQ page (in
  * {@link reqPage}), and to each publish (in {@link publishToRelays}). It is NOT a
@@ -122,15 +146,84 @@ class RelayRefusedError extends Error {
 	}
 }
 
+/**
+ * Answer a relay's NIP-42 AUTH challenge by signing it with `signer`.
+ *
+ * nostr-tools handles a challenge with `this.auth(this.onauth).catch(...)`. The
+ * promise behind it is settled by the relay's reply to our AUTH event, so it is
+ * REJECTED when the relay answers no, after nostr-tools' publish timeout when it
+ * never answers ("auth timed out"), and when we close the connection ("relay
+ * connection closed by us" — which {@link withRelay} does the moment its work is
+ * done, usually before the relay has replied).
+ *
+ * What the library does with that rejection depends on its version. In 2.24.3
+ * to 2.25.2 (2.25.0 is what the lockfile pins) the `.catch` re-throws it, and
+ * nothing can attach a handler to the re-throw, so Node ends the whole process:
+ * one relay's AUTH handling took down every send, poll and listener. From 2.25.3
+ * it prints "automatic auth failed:" with a stack trace instead. A reply sent on
+ * a closed socket is an unhandled rejection until 2.26.1.
+ *
+ * `auth` is wrapped so the library's call gets a promise that cannot reject, and
+ * a reply signed after the connection closed is not handed back. So from 2.25.0
+ * to 2.26.1 a refused or unanswered AUTH reply, or a close while we wait for the
+ * relay's answer, neither ends the process nor prints anything. The error is
+ * not lost: it goes to `log.debug` with the relay's URL and the error's message
+ * (never the key or the event), so a relay that refuses us can be found. A
+ * caller with no logger to hand over (publishToRelays, the fetch functions)
+ * leaves it unlogged. Two cases are left. Before 2.26.1 the library sends the
+ * reply one microtask after the check below, without awaiting it, so a close()
+ * landing exactly there is still unhandled. On 2.25.0 to 2.25.2 a signer that
+ * throws or returns an invalid event is printed by the library as "subscribe
+ * auth function failed:", and never reaches the log below. Whether the relay
+ * accepted us is learned from how it answers the REQ or the EVENT, as before.
+ */
+function answerAuthChallenges(
+	relay: Relay,
+	signer: AgxSigner,
+	url: string,
+	log: AgxLogger,
+): void {
+	// Verified before it is sent: a remote signer's answer is not trusted
+	// blindly, and verifyEvent is also what brands it a VerifiedEvent.
+	relay.onauth = async (evt) => {
+		const signed = await signer.signEvent(evt);
+		if (!verifyEvent(signed)) {
+			throw new Error("signer returned an invalid AUTH event");
+		}
+		if (!relay.connected) {
+			// A remote signer can take longer than the relay takes to answer the
+			// event, by which time withRelay has closed the connection. Handed
+			// back, the reply would be sent on a socket that is gone, and before
+			// 2.26.1 nostr-tools does not handle that failed send. It has nowhere
+			// to go, so it is never handed back. Throwing instead would print
+			// "subscribe auth function failed:" on 2.25.0 to 2.25.2.
+			return new Promise<never>(() => {});
+		}
+		return signed;
+	};
+	const auth = relay.auth;
+	relay.auth = (signAuthEvent) =>
+		auth.call(relay, signAuthEvent).catch((error) => {
+			log.debug?.("AGX: relay AUTH reply did not go through", {
+				relay: url,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return "";
+		});
+}
+
 async function withRelay<T>(
 	url: string,
 	fn: (relay: Relay) => Promise<T>,
 	signer?: AgxSigner,
+	ws?: WebSocketImpl,
+	wsForRelay?: RelayWebSocketSelector,
+	logger?: AgxLogger,
 ): Promise<T> {
 	// Bound the connect too: a relay can accept the TCP socket then stall the WS
 	// upgrade, which would otherwise hang here past any per-op budget.
 	const relay = await withTimeout(
-		Relay.connect(url),
+		connectRelay(url, wsForRelay?.(url) ?? ws),
 		RELAY_OP_TIMEOUT_MS,
 		// No URL in the label. A connect timeout surfaces as
 		// `rejected[].error` too, and every caller already renders the relay
@@ -139,15 +232,7 @@ async function withRelay<T>(
 		"relay connect",
 	);
 	if (signer) {
-		// Verified before it is sent: a remote signer's answer is not trusted
-		// blindly, and verifyEvent is also what brands it a VerifiedEvent.
-		relay.onauth = async (evt) => {
-			const signed = await signer.signEvent(evt);
-			if (!verifyEvent(signed)) {
-				throw new Error("signer returned an invalid AUTH event");
-			}
-			return signed;
-		};
+		answerAuthChallenges(relay, signer, url, logger ?? noopLogger);
 	}
 	try {
 		return await fn(relay);
@@ -255,11 +340,11 @@ const CLOSED_CONNECTION_ERROR = "SendingOnClosedConnection";
  * plus the one {@link withTimeout} generates. Everything matching means we never
  * got an answer — as opposed to getting one we did not like.
  *
- * Read off nostr-tools 2.25.0, which `package.json` pins EXACTLY for this
- * reason: these are its internal strings, not protocol, so a minor bump could
- * reword them and silently swap this classification's default. The tests below
- * assert each one; the pin is what makes a reword arrive as a lockfile change
- * someone reviews rather than as a `pnpm update`.
+ * Read off nostr-tools 2.25.0, the version the lockfile pins (`package.json`
+ * allows `^2.25.0`, so a fresh install can resolve a newer one): these are its
+ * internal strings, not protocol, so a minor bump could reword them and silently
+ * swap this classification's default. The tests below assert each one, so a
+ * reword shows up as a failing test after a bump, not as a wrong verdict.
  *
  * - `handleHardClose` supplies `relay connection closed` / `failed` / `timed out`
  *   / `closed by us`, all sharing one prefix, and `closeAllSubscriptions`
@@ -337,6 +422,7 @@ export async function fetchByAuthor(params: {
 	kinds: number[];
 	limit?: number;
 	signer?: AgxSigner;
+	ws?: WebSocketImpl;
 }): Promise<Event[]> {
 	return (await fetchByAuthorWithStatus(params)).events;
 }
@@ -353,6 +439,7 @@ export async function fetchByAuthorWithStatus(params: {
 	kinds: number[];
 	limit?: number;
 	signer?: AgxSigner;
+	ws?: WebSocketImpl;
 }): Promise<FetchByAuthorResult> {
 	const byId = new Map<string, Event>();
 	let answered = 0;
@@ -387,6 +474,66 @@ export async function fetchByAuthorWithStatus(params: {
 					}
 				},
 				params.signer,
+				params.ws,
+			),
+		),
+	);
+	return {
+		events: Array.from(byId.values()).sort(
+			(a, b) => b.created_at - a.created_at,
+		),
+		answered,
+	};
+}
+
+/** {@link fetchByFilterWithStatus}'s result. */
+export interface FetchByFilterResult {
+	/** Verified, deduped, newest-first. */
+	events: Event[];
+	/** How many relays completed the query (reached EOSE). Zero means NO relay
+	 * could be read — a connect timeout, a stalled or refused REQ — which is
+	 * NOT the same as "there are no such events". */
+	answered: number;
+}
+
+/**
+ * Fetch the latest events matching an arbitrary filter across relays — the
+ * capability scan behind Agent-Card dispatch (kinds, no author). Verified,
+ * deduped, newest-first. Best-effort. The caller owns enforcing every other
+ * filter dimension itself: the relay is untrusted and can answer with ANY
+ * validly-signed event.
+ */
+export async function fetchByFilterWithStatus(params: {
+	relays: string[];
+	/** REQ filter without `authors` (at least `kinds`). */
+	filter: { kinds: number[]; limit?: number };
+	ws?: WebSocketImpl;
+}): Promise<FetchByFilterResult> {
+	const byId = new Map<string, Event>();
+	let answered = 0;
+	await Promise.allSettled(
+		params.relays.map((url) =>
+			withRelay(
+				url,
+				async (relay) => {
+					const { events, complete } = await reqPage(relay, {
+						kinds: params.filter.kinds,
+						limit: params.filter.limit ?? 100,
+					});
+					if (complete) {
+						answered += 1;
+					}
+					for (const ev of events) {
+						if (!params.filter.kinds.includes(ev.kind)) {
+							continue;
+						}
+						if (!byId.has(ev.id) && verifyEvent(ev)) {
+							byId.set(ev.id, ev);
+						}
+					}
+				},
+				undefined,
+				params.ws,
 			),
 		),
 	);
@@ -403,6 +550,8 @@ export async function publishToRelays(
 	relays: string[],
 	event: Event,
 	signer?: AgxSigner,
+	ws?: WebSocketImpl,
+	wsForRelay?: RelayWebSocketSelector,
 ): Promise<{
 	ok: boolean;
 	accepted: number;
@@ -500,6 +649,8 @@ export async function publishToRelays(
 					);
 				},
 				signer,
+				ws,
+				wsForRelay,
 			),
 		),
 	);
@@ -557,6 +708,7 @@ export async function pollInbox(params: {
 	limit?: number;
 	signer?: AgxSigner;
 	logger?: AgxLogger;
+	ws?: WebSocketImpl;
 }): Promise<{ events: Event[]; complete: boolean }> {
 	const log = params.logger ?? noopLogger;
 	// CLAMPED, not just defaulted: `limit` arrives from
@@ -772,6 +924,9 @@ export async function pollInbox(params: {
 					return relayComplete;
 				},
 				params.signer,
+				params.ws,
+				undefined,
+				log,
 			),
 		),
 	);
@@ -828,6 +983,17 @@ export async function listenEvents(
 	relays: string[],
 	params: { pubkey: string } & AgxTransportListenerOptions & {
 		logger?: AgxLogger;
+		ws?: WebSocketImpl;
+		/**
+		 * Every gift-wrap rumor that opened for us and did NOT route as a
+		 * message or receipt. Transport-agnostic: the binding knows nothing
+		 * about what such a rumor means — the host decides (a host-level rumor
+		 * type, junk, anything). Return `true` to CLAIM it: the wrap is then
+		 * neither counted malformed nor discarded, and re-delivery after a
+		 * reconnect is the host's dedupe. Return `false`/undefined to leave
+		 * the default accounting (malformed → discarded → skipped as seen).
+		 */
+		onGiftWrapRumor?: (unwrapped: UnwrappedRumor) => boolean | Promise<boolean>;
 	},
 	callback: (
 		data: AgxIncomingMessage | AgxIncomingReceipt,
@@ -846,7 +1012,7 @@ export async function listenEvents(
 			// upgrade, which would otherwise hang here past any per-op budget.
 			const relay = await withTimeout(
 				// nostr-tools reconnects the socket and re-fires open subscriptions.
-				Relay.connect(url, { enableReconnect: true }),
+				connectRelay(url, params.ws, { enableReconnect: true }),
 				RELAY_OP_TIMEOUT_MS,
 				// No URL in the label. A connect timeout surfaces as
 				// `rejected[].error` too, and every caller already renders the relay
@@ -855,15 +1021,7 @@ export async function listenEvents(
 				"relay connect",
 			);
 			if (signer) {
-				// Verified before it is sent: a remote signer's answer is not trusted
-				// blindly, and verifyEvent is also what brands it a VerifiedEvent.
-				relay.onauth = async (evt) => {
-					const signed = await signer.signEvent(evt);
-					if (!verifyEvent(signed)) {
-						throw new Error("signer returned an invalid AUTH event");
-					}
-					return signed;
-				};
+				answerAuthChallenges(relay, signer, url, log);
 			}
 
 			let sub: Subscription | null = null;
@@ -899,6 +1057,16 @@ export async function listenEvents(
 							? await params.isKnown([event.id])
 							: new Set<string>();
 						if (known.has(event.id)) {
+							return;
+						}
+						// Verify before checking expiration or decrypting: a forged event
+						// copying a real wrap's id must never call onDiscarded (which would
+						// poison the seen store and drop the genuine wrap) or reach unwrapRumor.
+						if (!verifiedOnce(event)) {
+							log.debug?.("AGX: live gift wrap failed signature verification", {
+								relay: url,
+								eventId: event.id,
+							});
 							return;
 						}
 						const expiration = eventExpiration(event);
@@ -972,6 +1140,12 @@ export async function listenEvents(
 								// Forwarded as the sender declared it; trusting it is the host's call.
 								...(opened.evidence ? { evidence: opened.evidence } : {}),
 							});
+							return;
+						}
+						// Not a message, not a receipt: an unrouted gift-wrap rumor. The
+						// host may claim it (a host-level rumor type it recognizes);
+						// otherwise it is accounted malformed and discarded, as before.
+						if (params.onGiftWrapRumor && (await params.onGiftWrapRumor(unwrapped))) {
 							return;
 						}
 						await params.onDiscarded?.([event.id]);
