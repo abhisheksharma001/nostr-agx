@@ -269,6 +269,15 @@ function refusedFilters(filters: unknown[]): string | null {
 		if (values.some((value) => Array.isArray(value) && value.length > MAX_FILTER_VALUES)) {
 			return "error: too many values in a filter";
 		}
+		// `matches` calls `includes` on the lists and REQ slices by `limit`: another type can
+		// throw there, and a throw in the message handler ends the process.
+		const { ids, kinds, authors, limit } = filter as Filter;
+		if (
+			[ids, kinds, authors].some((list) => list != null && !Array.isArray(list)) ||
+			(limit != null && typeof limit !== "number")
+		) {
+			return "error: invalid filter";
+		}
 	}
 	return null;
 }
@@ -325,6 +334,12 @@ function attach(
 				return;
 			}
 			const [verb] = msg;
+
+			// The id is echoed back, and serialising a deeply nested array overflows the stack.
+			if ((verb === "REQ" || verb === "CLOSE") && typeof msg[1] !== "string") {
+				socket.send(JSON.stringify(["NOTICE", "error: subscription id must be a string"]));
+				return;
+			}
 
 			if (verb === "EVENT") {
 				const rawEvent = msg[1];
