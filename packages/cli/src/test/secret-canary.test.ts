@@ -1624,7 +1624,7 @@ const OWN: readonly Form[] = ["hex", "HEX"];
 const WHY = {
 	pr61: "PR #61 (merged) hides a run of 56 or more hex digits, in any case, in an unknown command or option",
 	tooMany: "the parser's 'too many arguments' quotes every extra word; PR #61 (merged) leaves it on purpose except for `gateway`",
-	pr64_66: "PRs #64 and #66 (merged) refuse a profile name that holds nsec1, in any case",
+	pr64_66: "PRs #64 (merged) and #66 (open) refuse a profile name that holds nsec1, in any case",
 	profileName: "a hex or %xx-escaped profile name is a valid folder name; no rule yet says what a profile name may hold",
 	pr65: "PR #65 (merged) refuses a value that holds nsec1, in any case",
 	pr75: "PR #75 (merged) refuses and hides a value that holds a key, also %xx-escaped",
@@ -1663,7 +1663,6 @@ const INTENDED: readonly KnownLeak[] = [
 	{ command: "config set", slot: "[value] (key=apiKey)", forms: ["nsec", "ncryptsec", "hex", "HEX", "nostr", "escaped", "NSEC"], channels: ["file-content", "request"], reason: "config set apiKey keeps the API key and sends it to the index as the bearer" },
 	{ command: "identity import", slot: "--stdin (stdin)", forms: ["nsec", "nostr", "NSEC"], channels: ["file-content"], reason: "identity import keeps the key it is given, in identity.json" },
 	{ command: "identity import", slot: "[secret]", forms: ["nsec", "nostr", "NSEC"], channels: ["file-content"], reason: "identity import keeps the key it is given, in identity.json" },
-	{ command: "room rotate", slot: "--key-stdin (stdin)", forms: ["hex", "HEX"], channels: ["file-content"], reason: "room rotate keeps the new room key it is given, in the profile (64 hex characters are a valid room key)" },
 	{ command: "tailscale enable", slot: "--auth-key", forms: ALL, channels: ["file-content"], reason: "a Tailscale secret is kept in tailscale.json" },
 	{ command: "tailscale enable", slot: "--auth-key-stdin (stdin)", forms: ALL, channels: ["file-content"], reason: "a Tailscale secret is kept in tailscale.json" },
 	{ command: "tailscale enable", slot: "--oauth-client-secret", forms: ALL, channels: ["file-content"], reason: "a Tailscale secret is kept in tailscale.json" },
@@ -2161,6 +2160,9 @@ const KNOWN_LEAKS: readonly KnownLeak[] = [
 	{ command: "room receive", slot: "--wait", forms: SHAPED, channels: ["json-stderr", "stderr"], reason: WHY.unchecked },
 	{ command: "room receive", slot: "--wait", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.escaped },
 	{ command: "room receive", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	// B-149: the own key piped as a room key is stored, and `room rotate` and `room share` also send it, encrypted, to every
+	// member named. The canary sees only the stored copy: it cannot read an encrypted payload.
+	{ command: "room rotate", slot: "--key-stdin (stdin)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "room rotate", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
 	{ command: "room rotate", slot: "<channelId>", forms: SHAPED, channels: ["json-stderr", "stderr"], reason: WHY.unchecked },
 	{ command: "room rotate", slot: "<channelId>", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.escaped },
@@ -2204,6 +2206,7 @@ const KNOWN_LEAKS: readonly KnownLeak[] = [
 	{ command: "serve", slot: "--handler", forms: SHAPED, channels: ["json-stderr", "stderr"], reason: WHY.unchecked },
 	{ command: "serve", slot: "--handler", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.escaped },
 	{ command: "serve", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	// B-149: the `serve --room*` options repeat or send a key.
 	{ command: "serve", slot: "--room", forms: ["nsec"], channels: ["relay", "stdout"], reason: WHY.unchecked },
 	{ command: "serve", slot: "--room", forms: ["ncryptsec", "nostr", "sentence", "NSEC"], channels: ["relay"], reason: WHY.unchecked },
 	{ command: "serve", slot: "--room", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
@@ -2217,6 +2220,7 @@ const KNOWN_LEAKS: readonly KnownLeak[] = [
 	{ command: "serve", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
 	{ command: "tailscale disable", slot: "--profile", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.profileName },
 	{ command: "tailscale disable", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	// B-149: `tailscale enable --control-url` is quoted back on stderr.
 	{ command: "tailscale enable", slot: "--control-url", forms: ["nsec", "ncryptsec", "sentence", "NSEC"], channels: ["json-stderr", "stderr"], reason: WHY.unchecked },
 	{ command: "tailscale enable", slot: "--control-url", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
 	{ command: "tailscale enable", slot: "--control-url", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.escaped },
