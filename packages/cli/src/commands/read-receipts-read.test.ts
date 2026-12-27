@@ -1,0 +1,286 @@
+/**
+ * `read` receipts (opt-in `readReceipts`), end to end on a throwaway local
+ * relay. Alice marks a thread read; nothing is sent then. Her next connected
+ * run sends the queued receipt, once.
+ */
+import { NostrTransport } from "@nostr-agx/nostr";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { effectiveProfile } from "../lib/config.js";
+import { EXIT } from "../lib/errors.js";
+import { startGateway } from "../lib/gateway/gateway.js";
+import { loadIdentity } from "../lib/identity.js";
+import { acquireLock } from "../lib/lock.js";
+import { toHexPubkey } from "../lib/peer.js";
+import { profileDir } from "../lib/paths.js";
+import { MessageStore } from "../lib/store/message-store.js";
+import { createAgxStore } from "../lib/ui/agx-store.js";
+import { createAgxSync } from "../lib/ui/agx-sync.js";
+import { type RunningRelay, startRelay } from "../relay/server.js";
+import { agx, sandbox } from "../test/helpers.js";
+
+let relay: RunningRelay;
+let box: ReturnType<typeof sandbox>;
+const npub: Record<string, string> = {};
+
+beforeAll(async () => {
+	relay = await startRelay({ port: 0 });
+});
+
+afterAll(async () => {
+	await relay.close();
+});
+
+async function ok(...args: string[]): Promise<string> {
+	const run = await agx(...args);
+	expect(run.code, `agx ${args.join(" ")}\n${run.stdout}${run.stderr}`).toBe(EXIT.ok);
+	return run.stdout;
+}
+
+beforeEach(async () => {
+	relay.clear();
+	box = sandbox();
+	for (const name of ["alice", "bob"]) {
+		await ok("--profile", name, "identity", "new");
+		await ok("--profile", name, "config", "set", "relays", `ws://127.0.0.1:${relay.port}`);
+		npub[name] = loadIdentity(name).npub;
+	}
+	await ok("--profile", "alice", "identity", "allow", npub.bob);
+	await ok("--profile", "bob", "identity", "allow", npub.alice);
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	process.exitCode = undefined;
+	box.restore();
+});
+
+const setting = (value: "on" | "off") => ok("--profile", "alice", "config", "set", "readReceipts", value);
+
+function spyPublish() {
+	return vi.spyOn(NostrTransport.prototype, "publishReceipt");
+}
+
+type Spy = ReturnType<typeof spyPublish>;
+
+const reads = (spy: Spy) => spy.mock.calls.map((call) => call[1]).filter((receipt) => receipt.status === "read");
+
+function inbound() {
+	return new MessageStore(profileDir("alice")).listMessages({ direction: "in" });
+}
+
+/** Bob sends one message and alice pulls it, unread. Returns its thread id. */
+async function arrive(text = "hello"): Promise<string> {
+	await ok("--profile", "bob", "send", npub.alice, text);
+	await ok("--profile", "alice", "inbox", "--wait", "5");
+	const message = inbound().find((m) => m.text === text);
+	return message!.contextId!;
+}
+
+const markRead = (contextId: string) => ok("--profile", "alice", "thread", contextId, "--mark-read");
+
+async function bobSees(): Promise<(string | null)[]> {
+	await ok("--profile", "bob", "inbox", "--wait", "5");
+	return new MessageStore(profileDir("bob")).listMessages({ direction: "out" }).map((m) => m.deliveryStatus);
+}
+
+function allowedHex(): Set<string> {
+	return new Set(effectiveProfile("alice").allow.map((entry) => toHexPubkey(entry, "allowlist entry")));
+}
+
+async function uiSync(store: MessageStore): Promise<void> {
+	const sync = await createAgxSync({
+		profileName: "alice",
+		profile: effectiveProfile("alice"),
+		identity: loadIdentity("alice"),
+		store,
+		allowed: allowedHex(),
+		verbose: false,
+	});
+	try {
+		await sync.sync();
+	} finally {
+		await sync.close();
+	}
+}
+
+async function until(condition: () => boolean): Promise<void> {
+	const deadline = Date.now() + 20_000;
+	while (!condition()) {
+		if (Date.now() > deadline) {
+			throw new Error("condition not met in time");
+		}
+		await new Promise((r) => setTimeout(r, 25));
+	}
+}
+
+/** Each connected run that sends what is queued. */
+const runs: Record<string, (spy: Spy) => Promise<void>> = {
+	"agx inbox": async () => {
+		await ok("--profile", "alice", "inbox", "--wait", "5");
+	},
+	"agx wait": async () => {
+		await ok("--profile", "alice", "wait", "--timeout", "3");
+	},
+	"agx serve": async () => {
+		await ok("--profile", "alice", "serve", "--once", "--no-reply");
+	},
+	"the UI's sync": async () => {
+		await uiSync(new MessageStore(profileDir("alice"), undefined, { claimSpool: true }));
+	},
+	"agx gateway": async (spy) => {
+		const before = reads(spy).length;
+		const gateway = await startGateway({ profile: "alice", port: 0, pollIntervalMs: 100 });
+		try {
+			await until(() => reads(spy).length > before);
+			// Several more polls, to catch a second send.
+			await new Promise((r) => setTimeout(r, 600));
+		} finally {
+			await gateway.close();
+		}
+	},
+};
+
+describe.each(Object.entries(runs))("a thread marked read, sent by %s", (name, run) => {
+	it("shows read to the sender, and is sent once", async () => {
+		await setting("on");
+		const thread = await arrive();
+		const spy = spyPublish();
+		await markRead(thread);
+		await run(spy);
+		expect(reads(spy)).toHaveLength(1);
+		expect(reads(spy)[0]).toMatchObject({ contextId: thread, readAt: inbound()[0]!.readAt });
+		if (name !== "agx gateway") {
+			await run(spy);
+		}
+		await ok("--profile", "alice", "inbox", "--wait", "5");
+		expect(reads(spy)).toHaveLength(1);
+		expect(await bobSees()).toEqual(["read"]);
+	});
+
+	it("sends no read receipt with readReceipts off (the default)", async () => {
+		const thread = await arrive();
+		const spy = spyPublish();
+		const before = relay.events().length;
+		await markRead(thread);
+		if (name === "agx gateway") {
+			const gateway = await startGateway({ profile: "alice", port: 0, pollIntervalMs: 100 });
+			await new Promise((r) => setTimeout(r, 1500));
+			await gateway.close();
+		} else {
+			await run(spy);
+		}
+		expect(spy).not.toHaveBeenCalled();
+		expect(relay.events().length).toBe(before);
+	});
+});
+
+describe("queued read receipts, the edges", () => {
+	it("thread --mark-read connects to nothing", async () => {
+		await setting("on");
+		const thread = await arrive();
+		const spy = spyPublish();
+		const before = relay.events().length;
+		await ok("--profile", "alice", "config", "set", "relays", "ws://127.0.0.1:1");
+		await markRead(thread);
+		expect(spy).not.toHaveBeenCalled();
+		expect(relay.events().length).toBe(before);
+	});
+
+	it("off when marked, on later: nothing is sent", async () => {
+		const thread = await arrive();
+		await markRead(thread);
+		await setting("on");
+		const spy = spyPublish();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
+	});
+
+	it("on when marked, off before the next run: nothing is sent, also after turning it on again", async () => {
+		await setting("on");
+		const thread = await arrive();
+		await markRead(thread);
+		await setting("off");
+		const spy = spyPublish();
+		await runs["agx inbox"]!(spy);
+		await setting("on");
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
+	});
+
+	it("marking the same thread again queues nothing", async () => {
+		await setting("on");
+		const thread = await arrive();
+		const spy = spyPublish();
+		await markRead(thread);
+		await runs["agx inbox"]!(spy);
+		await markRead(thread);
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toHaveLength(1);
+	});
+
+	it("two runs overlapping in one process send it once", async () => {
+		await setting("on");
+		const thread = await arrive();
+		await markRead(thread);
+		const spy = spyPublish();
+		const store = new MessageStore(profileDir("alice"), undefined, { claimSpool: true });
+		await Promise.all([uiSync(store), uiSync(store)]);
+		expect(reads(spy)).toHaveLength(1);
+	});
+
+	it("a sender removed from the allowlist gets nothing", async () => {
+		await setting("on");
+		const thread = await arrive();
+		await markRead(thread);
+		await ok("--profile", "alice", "identity", "deny", npub.bob);
+		const spy = spyPublish();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
+	});
+
+	it("marked while another process holds the store: queued, then sent", async () => {
+		await setting("on");
+		const thread = await arrive();
+		const spy = spyPublish();
+		const release = acquireLock("alice");
+		try {
+			await markRead(thread);
+		} finally {
+			release();
+		}
+		await runs["agx inbox"]!(spy);
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toHaveLength(1);
+	});
+
+	it("a send that fails is kept and tried again, then sent once", async () => {
+		await setting("on");
+		const thread = await arrive();
+		await markRead(thread);
+		const spy = spyPublish().mockResolvedValueOnce({ ok: false }).mockRejectedValueOnce(new Error("relay down"));
+		await runs["agx inbox"]!(spy);
+		await runs["agx inbox"]!(spy);
+		await runs["agx inbox"]!(spy);
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toHaveLength(3);
+		expect(await bobSees()).toEqual(["read"]);
+	});
+
+	it("marking read in the UI queues it too", async () => {
+		await setting("on");
+		const thread = await arrive();
+		const spy = spyPublish();
+		const store = new MessageStore(profileDir("alice"), undefined, { claimSpool: true });
+		createAgxStore({
+			dir: profileDir("alice"),
+			store,
+			allowed: allowedHex(),
+			loadAllow: () => [...allowedHex()],
+			changeAllow: () => undefined,
+			readReceipts: () => effectiveProfile("alice").readReceipts,
+		}).markThreadRead(thread);
+		expect(spy).not.toHaveBeenCalled();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toHaveLength(1);
+	});
+});
