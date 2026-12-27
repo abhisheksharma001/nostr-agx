@@ -1295,4 +1295,24 @@ describe("B-144: a card that lists hybrid is a card sighting even when a newer m
 		const again = await setup({ hybrid: true, secret, seenStore: store });
 		expect((await again.transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
 	});
+
+	it("does not save an older card as a sighting when it lists only nip44, or hybrid with no key", { timeout: 30_000 }, async () => {
+		for (const card of [legacyCard(1_000), { ...hybridCard(1_000), mlKem768PublicKey: null }]) {
+			__resetHybridSeenForTests();
+			nextWindow();
+			const secret = generateSecretKey();
+			const record = vi.fn(() => true);
+			const store: HybridSeenStore = { get: () => undefined, record, forget: () => undefined };
+			pollInbox.mockResolvedValue({
+				events: [await keyedMessage(peerSecret, secret, now() - 100)],
+				complete: true,
+			});
+			const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+			await transport.poll({ since: 0 });
+			view = card;
+			expect((await transport.publishMessage(PEER, { text: "reply" })).ok).toBe(true);
+			expect(record).toHaveBeenCalledWith(PEER, expect.any(Number), { answered: true });
+			expect(record).not.toHaveBeenCalledWith(PEER, 1_000);
+		}
+	});
 });
