@@ -285,7 +285,7 @@ export function buildProgram(): Command {
 	config
 		.command("set <key> [value]")
 		.description(
-			"set apiBaseUrl | apiKey | orgSlug | relays | roomRelay | roomRelayCa | org | nip05 (apiKey: pipe it with --stdin)",
+			"set apiBaseUrl | apiKey | orgSlug | relays | roomRelay | roomRelayCa | org | nip05 | readReceipts (apiKey: pipe it with --stdin)",
 		)
 		.option("--stdin", "read the value from stdin (one line)")
 		.action((key, value, options) =>

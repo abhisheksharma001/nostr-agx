@@ -107,6 +107,9 @@ export const profileSchema = z.object({
 	/** Hex pubkeys this agent will accept task requests from. Default-deny: an
 	 * empty list means nobody, which is the SPEC's required posture. */
 	allow: z.array(z.string()).default([]),
+	/** Opt-in: tell an allowed sender that their plain message arrived (a
+	 * `delivered` receipt). Off means no such receipt is ever sent. */
+	readReceipts: z.boolean().default(false),
 	/** The Buzz relay room coordination goes to (NIP-29). Distinct from `relays`,
 	 * which carries the 1:1 payload transport: a task envelope never touches the
 	 * room relay. See lib/room-relay.ts. */
@@ -770,6 +773,7 @@ const SETTABLE = [
 	"rooms",
 	"org",
 	"nip05",
+	"readReceipts",
 ] as const;
 
 export type SettableKey = (typeof SETTABLE)[number];
@@ -795,6 +799,13 @@ export function coerceSettableValue(
 				.map((r) => r.trim())
 				.filter(Boolean),
 		};
+	}
+	if (key === "readReceipts") {
+		// The value is not echoed back: a mistyped command line can hold anything.
+		if (value !== "on" && value !== "off") {
+			throw usageError("readReceipts takes on or off.", "agx config set readReceipts on");
+		}
+		return { readReceipts: value === "on" };
 	}
 	if (key === "rooms") {
 		// A structured key: the value is JSON (or `null` to clear).

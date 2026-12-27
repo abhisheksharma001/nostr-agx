@@ -127,6 +127,10 @@ export function configShowCommand(options: ConfigOptions): void {
 	kv("org", profile.org);
 	kv("nip05", profile.nip05);
 	kv("allow", `${profile.allow.length} peer(s)`);
+	// Listed only when on, so the output is unchanged for everyone who never set it.
+	if (profile.readReceipts) {
+		kv("readReceipts", "on");
+	}
 	kv("file", configPath());
 	// An entry of `allow` that is not a valid peer key may be a secret key pasted in
 	// by mistake, so `--json` leaves it out and names it by its place in the saved

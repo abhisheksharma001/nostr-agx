@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { effectiveProfile } from "../lib/config.js";
 import { EXIT } from "../lib/errors.js";
@@ -26,7 +26,7 @@ describe("the readReceipts setting", () => {
 	it("is off when it was never set", async () => {
 		expect(effectiveProfile("default").readReceipts).toBe(false);
 		expect(await shown()).toBe(false);
-		expect((await agx("config", "show")).stdout).toMatch(/readReceipts\s+off/);
+		expect((await agx("config", "show")).stdout).not.toContain("readReceipts");
 	});
 
 	it("config set on turns it on, and config show lists it", async () => {
@@ -54,6 +54,7 @@ describe("the readReceipts setting", () => {
 			expect(run.stdout + run.stderr).not.toContain("nsec1pastedbymistake");
 		}
 		expect(effectiveProfile("default").readReceipts).toBe(false);
-		expect(readFileSync(configPath(), "utf8")).not.toContain('"readReceipts": true');
+		// A refused value writes nothing: there is still no config file at all.
+		expect(existsSync(configPath())).toBe(false);
 	});
 });
