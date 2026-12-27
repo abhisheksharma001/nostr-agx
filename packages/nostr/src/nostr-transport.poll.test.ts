@@ -11,6 +11,12 @@ vi.mock("./relay-pool", () => ({
 	pollInbox: (...args: unknown[]) => pollInbox(...args),
 	listenEvents: vi.fn(async () => [])
 }));
+// These wraps are built without proof-of-work; the floor has its own tests
+// (pow-floor.test.ts).
+vi.mock("./giftwrap", async (importOriginal) => ({
+	...(await importOriginal<typeof import("./giftwrap")>()),
+	meetsPowFloor: () => true,
+}));
 
 import { type Event, finalizeEvent, generateSecretKey } from "nostr-tools";
 import { signMessageEvent, signReceiptEvent } from "./events";

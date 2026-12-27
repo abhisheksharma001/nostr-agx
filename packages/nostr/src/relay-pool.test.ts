@@ -45,6 +45,12 @@ vi.mock("nostr-tools/relay", () => ({
 		connect: connectRelay,
 	},
 }));
+// These wraps are built without proof-of-work; the floor has its own tests
+// (pow-floor.test.ts).
+vi.mock("./giftwrap", async (importOriginal) => ({
+	...(await importOriginal<typeof import("./giftwrap")>()),
+	meetsPowFloor: () => true,
+}));
 
 import { MAX_WRAP_BACKDATE_SEC } from "./giftwrap";
 import {

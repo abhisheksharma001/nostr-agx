@@ -24,6 +24,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { connectRelay } = vi.hoisted(() => ({ connectRelay: vi.fn() }));
 vi.mock("nostr-tools/relay", () => ({ Relay: { connect: connectRelay } }));
+// These wraps are built without proof-of-work; the floor has its own tests
+// (pow-floor.test.ts).
+vi.mock("./giftwrap", async (importOriginal) => ({
+	...(await importOriginal<typeof import("./giftwrap")>()),
+	meetsPowFloor: () => true,
+}));
 
 import { createRumor, WRAP_TTL_SEC } from "./giftwrap";
 import { openMessageEvent } from "./events";
