@@ -290,80 +290,94 @@ async function enableViaEllaworx(
 		hostLabel: hostname(),
 	});
 
-	let clearedControlUrl: string | null = null;
-	const next = updateProfile(profileName, (profile) => {
-		clearedControlUrl = profile.tailscale.controlUrl;
-		return {
-			tailscale: {
-				...profile.tailscale,
+	// The new settings as a change to a given profile, as in `tailscaleEnableCommand`: applied to a fresh
+	// read for the check below, and again to the profile as it is on disk when the config lock is held.
+	const change = (profile: Profile) => ({
+		tailscale: {
+			...profile.tailscale,
+			enabled: true,
+			authMode: "oauth" as const,
+			hostname:
+				options.hostname === undefined
+					? profile.tailscale.hostname
+					: options.hostname || null,
+			stateDir:
+				options.stateDir === undefined
+					? profile.tailscale.stateDir
+					: options.stateDir || null,
+			ephemeral: profile.tailscale.ephemeral,
+			// The minted credential is for Tailscale's control plane, so a control
+			// server stored earlier (a Headscale, say) must not be kept: the node
+			// would try to join it with the Ellaworx-minted key.
+			controlUrl: null,
+			oauth: {
+				...profile.tailscale.oauth,
+				tokenUrl: credential.tokenUrl,
+				tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
+				clientId: credential.clientId,
+				tailnet: credential.tailnet,
+				apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
+			},
+		},
+	});
+
+	// A short start/stop verifies the minted credentials and the bundled launcher.
+	// Nothing is saved unless it works. Long-running commands start their own
+	// proxy through NostrTransport.
+	const current = getProfile(profileName);
+	const proxy =
+		options.up === false
+			? undefined
+			: await startTailscaleForProfile(
+					profileName,
+					withEnvOverrides({ ...current, ...change(current) }),
+					{ oauthClientSecret: credential.clientSecret },
+				);
+	try {
+		// The secret first: if it cannot be written, the profile is still as it was.
+		// It goes into profiles/<name>/tailscale.json (mode 0600), never into
+		// config.json, and is never printed.
+		saveTailscaleSecret(profileName, { oauthClientSecret: credential.clientSecret });
+		let clearedControlUrl: string | null = null;
+		const next = updateProfile(profileName, (profile) => {
+			clearedControlUrl = profile.tailscale.controlUrl;
+			return change(profile);
+		});
+
+		const status = tailscaleStatusForProfile(profileName, next);
+		heading("agx tailscale enable (Ellaworx)");
+		kv("profile", profileName);
+		kv("enabled", "yes (opt-in)");
+		kv("auth", "OAuth service (minted by Ellaworx)");
+		kv("tailnet", credential.tailnet);
+		kv("client id", credential.clientId);
+		if (credential.name) {
+			kv("credential", credential.name);
+		}
+		kv("hostname", status.hostname);
+		kv("state dir", stateDirDescription(status));
+		kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
+		if (clearedControlUrl) {
+			info(
+				`Cleared the stored control server (${clearedControlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
+			);
+		}
+
+		if (!proxy) {
+			info("Not starting the proxy yet (--no-up). Run `agx tailscale up` to check it.");
+			json({
+				profile: profileName,
 				enabled: true,
 				authMode: "oauth",
-				hostname:
-					options.hostname === undefined
-						? profile.tailscale.hostname
-						: options.hostname || null,
-				stateDir:
-					options.stateDir === undefined
-						? profile.tailscale.stateDir
-						: options.stateDir || null,
-				ephemeral: profile.tailscale.ephemeral,
-				// The minted credential is for Tailscale's control plane, so a control
-				// server stored earlier (a Headscale, say) must not be kept: the node
-				// would try to join it with the Ellaworx-minted key.
-				controlUrl: null,
-				oauth: {
-					...profile.tailscale.oauth,
-					tokenUrl: credential.tokenUrl,
-					tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
-					clientId: credential.clientId,
-					tailnet: credential.tailnet,
-					apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
-				},
-			},
-		};
-	});
-	// The secret goes into profiles/<name>/tailscale.json (mode 0600), never
-	// into config.json, and is never printed.
-	saveTailscaleSecret(profileName, { oauthClientSecret: credential.clientSecret });
+				source: "ellaworx",
+				tailnet: credential.tailnet,
+				clientId: credential.clientId,
+				credential: credential.name,
+				hostname: status.hostname,
+			});
+			return;
+		}
 
-	const status = tailscaleStatusForProfile(profileName, next);
-	heading("agx tailscale enable (Ellaworx)");
-	kv("profile", profileName);
-	kv("enabled", "yes (opt-in)");
-	kv("auth", "OAuth service (minted by Ellaworx)");
-	kv("tailnet", credential.tailnet);
-	kv("client id", credential.clientId);
-	if (credential.name) {
-		kv("credential", credential.name);
-	}
-	kv("hostname", status.hostname);
-	kv("state dir", stateDirDescription(status));
-	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
-	if (clearedControlUrl) {
-		info(
-			`Cleared the stored control server (${clearedControlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
-		);
-	}
-
-	if (options.up === false) {
-		info("Not starting the proxy yet (--no-up). Run `agx tailscale up` to check it.");
-		json({
-			profile: profileName,
-			enabled: true,
-			authMode: "oauth",
-			source: "ellaworx",
-			tailnet: credential.tailnet,
-			clientId: credential.clientId,
-			credential: credential.name,
-			hostname: status.hostname,
-		});
-		return;
-	}
-
-	// A short start/stop verifies the credentials and the bundled launcher.
-	// Long-running commands start their own proxy through NostrTransport.
-	const proxy = await startTailscaleForProfile(profileName, effectiveProfile(profileName));
-	try {
 		kv("relay proxy", displayTailscaleProxyUrl(proxy.url));
 		info(
 			"Verified and stopped the node. `agx serve` and `agx gateway` start their own proxy when Tailscale is enabled.",
@@ -380,7 +394,7 @@ async function enableViaEllaworx(
 			relayProxy: displayTailscaleProxyUrl(proxy.url),
 		});
 	} finally {
-		await proxy.stop();
+		await proxy?.stop();
 	}
 }
 
