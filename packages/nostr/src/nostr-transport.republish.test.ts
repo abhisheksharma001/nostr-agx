@@ -102,9 +102,11 @@ describe("publishMessage offers a resend of the same signed wrap (NOS-9)", () =>
 	});
 
 	it("reports a resend the peer's relays refused as not ok, the same way the first send is judged", async () => {
-		publishToRelays.mockImplementation(async (targets: string[]) =>
-			outcome(targets, [{ relay: THEIRS, error: "blocked", kind: "refused" }]),
-		);
+		publishToRelays
+			.mockImplementationOnce(async (targets: string[]) => allUnreachable(targets))
+			.mockImplementationOnce(async (targets: string[]) =>
+				outcome(targets, [{ relay: THEIRS, error: "blocked", kind: "refused" }]),
+			);
 
 		const first = await (await transport()).publishMessage(PEER, { text: "hi" });
 		expect(first.ok).toBe(false);
@@ -113,6 +115,71 @@ describe("publishMessage offers a resend of the same signed wrap (NOS-9)", () =>
 
 		// Our relay took it both times, but the peer reads from theirs.
 		expect(again.ok).toBe(false);
+	});
+
+	it("offers no resend when every relay the peer lists refused for good", async () => {
+		publishToRelays.mockImplementation(async (targets: string[]) =>
+			outcome(targets, [
+				{ relay: THEIRS, error: "blocked: not on the list", kind: "refused" },
+			]),
+		);
+
+		const first = await (await transport()).publishMessage(PEER, { text: "hi" });
+
+		expect(first.ok).toBe(false);
+		expect(first.republish).toBeUndefined();
+	});
+
+	it("offers no resend when the peer refused for good, even if one of ours was unreachable", async () => {
+		publishToRelays.mockImplementation(async (targets: string[]) =>
+			outcome(targets, [
+				{ relay: OURS, error: "dial failed", kind: "unreachable" },
+				{ relay: THEIRS, error: "invalid: too large", kind: "refused" },
+			]),
+		);
+
+		const first = await (await transport()).publishMessage(PEER, { text: "hi" });
+
+		expect(first.ok).toBe(false);
+		expect(first.republish).toBeUndefined();
+	});
+
+	it("offers no resend when the peer lists no relays and ours refused for good", async () => {
+		resolvePeerRelays.mockResolvedValue([]);
+		publishToRelays.mockImplementation(async (targets: string[]) =>
+			outcome(targets, [{ relay: OURS, error: "pow: 28 needed", kind: "refused" }]),
+		);
+
+		const first = await (await transport()).publishMessage(PEER, { text: "hi" });
+
+		expect(first.ok).toBe(false);
+		expect(first.republish).toBeUndefined();
+	});
+
+	it("offers a resend when the peer's relay refused with `rate-limited:`", async () => {
+		publishToRelays.mockImplementation(async (targets: string[]) =>
+			outcome(targets, [
+				{ relay: THEIRS, error: "rate-limited: slow down", kind: "refused" },
+			]),
+		);
+
+		const first = await (await transport()).publishMessage(PEER, { text: "hi" });
+
+		expect(first.ok).toBe(false);
+		expect(first.republish).toBeTypeOf("function");
+	});
+
+	it("offers no resend when the send went through but one relay was unreachable", async () => {
+		publishToRelays.mockImplementation(async (targets: string[]) =>
+			outcome(targets, [
+				{ relay: OURS, error: "dial failed", kind: "unreachable" },
+			]),
+		);
+
+		const first = await (await transport()).publishMessage(PEER, { text: "hi" });
+
+		expect(first.ok).toBe(true);
+		expect(first.republish).toBeUndefined();
 	});
 
 	it("offers no resend when the first send went through", async () => {
