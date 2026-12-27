@@ -1,7 +1,9 @@
 import { createApiClient, toCliError } from "../lib/api.js";
 import { resolveApiCredentials, resolveProfileName } from "../lib/config.js";
+import { usageError } from "../lib/errors.js";
 import { heading, info, json, say, table } from "../lib/output.js";
-import { renderListingRows } from "./listing.js";
+import { isPastedSecretKey } from "../lib/peer.js";
+import { indexText, renderListingRows } from "./listing.js";
 
 export interface SearchOptions {
 	profile?: string;
@@ -18,6 +20,13 @@ export async function searchCommand(
 	query: string | undefined,
 	options: SearchOptions,
 ): Promise<void> {
+	// The text goes to the remote index as typed. A secret key must not be sent there.
+	if (query !== undefined && isPastedSecretKey(query)) {
+		throw usageError(
+			"The search text you gave is a secret key (nsec1…), so it is not sent and not shown here.",
+			"Search for a name, a handle or a capability instead, for example:  agx search payables",
+		);
+	}
 	const profileName = resolveProfileName(options.profile);
 	const creds = resolveApiCredentials(profileName, { org: options.org });
 	const client = createApiClient(creds);
@@ -46,7 +55,7 @@ export async function searchCommand(
 	}
 
 	heading(
-		`${result.total} result${result.total === 1 ? "" : "s"} — searching as "${creds.orgSlug}"`,
+		`${indexText(result.total)} result${result.total === 1 ? "" : "s"} — searching as "${indexText(creds.orgSlug)}"`,
 	);
 	table(renderListingRows(result.listings), [
 		"NAME",

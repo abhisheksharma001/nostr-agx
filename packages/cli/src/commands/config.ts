@@ -1,8 +1,10 @@
+import { normalizePubkey } from "@nostr-agx/nostr";
 import {
 	BEST_EFFORT_RPC_TIMEOUT_MS,
 	createApiClient,
 	toCliError,
 } from "../lib/api.js";
+import { verifyOwnerAttestation } from "@nostr-agx/buzz";
 import {
 	apiBaseUrlWasChosen,
 	assertApiBaseUrl,
@@ -14,10 +16,12 @@ import {
 	loadConfig,
 	migrateLegacyKeysNow,
 	rebindHint,
+	refuseSecretKeyAsProfileName,
 	resolveProfileName,
 	saveConfig,
 	updateProfile,
 } from "../lib/config.js";
+import { withConfigLock } from "../lib/config-lock.js";
 import {
 	type CredentialEntry,
 	getCredential,
@@ -25,6 +29,7 @@ import {
 	setCredential,
 } from "../lib/credentials.js";
 import { EXIT, usageError } from "../lib/errors.js";
+import { loadIdentity } from "../lib/identity.js";
 import {
 	heading,
 	info,
@@ -98,7 +103,7 @@ export function configShowCommand(options: ConfigOptions): void {
 		);
 	}
 	const profileName = resolveProfileName(options.profile);
-	const { apiKey: _key, ...profile } = effectiveProfile(profileName);
+	const { apiKey: _key, roomKey: _roomKey, ...profile } = effectiveProfile(profileName);
 	const credentials = credentialSummary(profileName);
 	heading(`profile "${profileName}"`);
 	kv("apiBaseUrl", profile.apiBaseUrl);
@@ -110,11 +115,42 @@ export function configShowCommand(options: ConfigOptions): void {
 	);
 	kv("orgSlug", profile.orgSlug);
 	kv("relays", profile.relays.join(", "));
+	kv("roomRelay", profile.roomRelay);
+	kv("roomEvents", profile.roomEvents);
+	kv("roomKey", _roomKey ? `${maskKey(_roomKey)} (room bodies sealed client-side)` : null);
+	kv(
+		"rooms",
+		profile.rooms.length === 0
+			? "—"
+			: profile.rooms.map((binding) => `${binding.capability} → ${binding.room}`).join(", "),
+	);
 	kv("org", profile.org);
 	kv("nip05", profile.nip05);
 	kv("allow", `${profile.allow.length} peer(s)`);
 	kv("file", configPath());
-	json({ profile: profileName, ...profile, credentials });
+	// An entry of `allow` that is not a valid peer key may be a secret key pasted in
+	// by mistake, so `--json` leaves it out and names it by its place in the saved
+	// list (counted from 1, as `agx doctor` counts) instead of printing its text. A
+	// peer key is 32 bytes (64 hex characters); `normalizePubkey` also accepts an
+	// npub that carries another number of bytes, so the length is checked here.
+	const allow: string[] = [];
+	const invalidPositions: number[] = [];
+	for (const [index, entry] of profile.allow.entries()) {
+		const hex = normalizePubkey(entry);
+		if (hex === null || hex.length !== 64) {
+			invalidPositions.push(index + 1);
+		} else {
+			allow.push(entry);
+		}
+	}
+	json({
+		profile: profileName,
+		...profile,
+		allow,
+		roomKey: maskKey(_roomKey),
+		credentials,
+		...(invalidPositions.length > 0 ? { invalidPositions } : {}),
+	});
 }
 
 async function setApiKey(
@@ -253,6 +289,19 @@ export async function configSetCommand(
 		);
 	}
 	const patch = coerceSettableValue(settable, raw);
+	if (settable === "roomAttestation" && patch.roomAttestation) {
+		// Shape alone says nothing: an attestation minted for another profile's
+		// key (or pasted with a typo) is well-formed AND useless. The client can
+		// verify the owner's signature against THIS profile's key here, at set
+		// time — never wait for the relay to refuse it mid-conversation.
+		const pubkey = loadIdentity(profileName).publicKey;
+		if (!verifyOwnerAttestation(pubkey, patch.roomAttestation)) {
+			throw usageError(
+				"The roomAttestation value does not verify for profile \"" + profileName + "\"'s key (minted for another profile, or corrupted in transit).",
+				"Mint it instead: agx room attest --owner <ownerProfile>   (or clear it: agx config set roomAttestation null)",
+			);
+		}
+	}
 	if (settable === "apiBaseUrl" && patch.apiBaseUrl) {
 		patch.apiBaseUrl = assertApiBaseUrl(patch.apiBaseUrl, {
 			exitCode: EXIT.usage,
@@ -274,15 +323,24 @@ export async function configSetCommand(
 }
 
 export function configUseCommand(profileName: string): void {
-	const config = loadConfig();
-	if (!config.profiles[profileName]) {
-		// Creating on switch is deliberate: a new profile is the supported way to
-		// hold a second identity or a second organization's key.
-		config.profiles[profileName] = getProfile(profileName);
+	refuseSecretKeyAsProfileName(profileName, "argument");
+	// The lock covers the read and the write, so a profile created or an allowlist changed by a
+	// command running at the same time is not dropped.
+	const created = withConfigLock(() => {
+		const config = loadConfig();
+		const isNew = !config.profiles[profileName];
+		if (isNew) {
+			// Creating on switch is deliberate: a new profile is the supported way to
+			// hold a second identity or a second organization's key.
+			config.profiles[profileName] = getProfile(profileName);
+		}
+		config.currentProfile = profileName;
+		saveConfig(config);
+		return isNew;
+	});
+	if (created) {
 		info(`Created profile "${profileName}".`);
 	}
-	config.currentProfile = profileName;
-	saveConfig(config);
 	ok(`Active profile is now "${profileName}".`);
 }
 
