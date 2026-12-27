@@ -2636,7 +2636,7 @@ export class AgxClient {
 				reason,
 			});
 		if (!republish) {
-			notDelivered("publish failed and the transport cannot resend it");
+			notDelivered("publish failed and the transport offers no resend");
 			return;
 		}
 		if (this.stopping) {

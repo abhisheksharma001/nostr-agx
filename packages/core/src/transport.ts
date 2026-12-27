@@ -118,7 +118,8 @@ export interface AgxTransport {
 		 * event id, so a peer that already got a copy drops the second as a
 		 * duplicate. It never signs anew. Calling `publishMessage` again would
 		 * make a new message with a new id (and, on Nostr, new proof of work).
-		 * Absent when nothing was signed, and on a binding that cannot resend. */
+		 * Absent when nothing was signed, when a resend cannot help (the refusal
+		 * was final), and on a binding that cannot resend. */
 		republish?: () => Promise<{ ok: boolean }>;
 	}>;
 

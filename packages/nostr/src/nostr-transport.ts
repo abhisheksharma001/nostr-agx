@@ -679,6 +679,16 @@ export class NostrTransport implements AgxTransport {
 			peerRelays,
 		);
 
+		// NOS-9: resend only if a relay might answer differently next time: it
+		// was not reached, or it said `rate-limited:` (NIP-01's prefix). Any other
+		// refusal is final. When every relay the peer lists refused, only theirs
+		// count: a resend that reaches one of ours still does not reach the peer.
+		const worthResending = published.rejected.some(
+			(r) =>
+				(deliveredToPeer !== false || peerRelays.includes(r.relay)) &&
+				(r.kind === "unreachable" || r.error.startsWith("rate-limited:")),
+		);
+
 		return {
 			// A publish that reached none of the recipient's relays is not a
 			// success, even though ours stored it. Deliberate behaviour change:
@@ -698,7 +708,7 @@ export class NostrTransport implements AgxTransport {
 			// the same relays, judged the same way. Calling `publishMessage` again
 			// instead would build a new wrap: a new event id the peer cannot dedupe,
 			// and new proof of work.
-			...(published.ok && deliveredToPeer !== false
+			...((published.ok && deliveredToPeer !== false) || !worthResending
 				? {}
 				: {
 						republish: async () => {
