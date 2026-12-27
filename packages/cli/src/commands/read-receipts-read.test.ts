@@ -22,6 +22,9 @@ let relay: RunningRelay;
 let box: ReturnType<typeof sandbox>;
 const npub: Record<string, string> = {};
 
+// Real processes of work against a real relay, and `agx wait` runs out its own timeout.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
+
 beforeAll(async () => {
 	relay = await startRelay({ port: 0 });
 });
@@ -119,7 +122,7 @@ const runs: Record<string, (spy: Spy) => Promise<void>> = {
 		await ok("--profile", "alice", "inbox", "--wait", "5");
 	},
 	"agx wait": async () => {
-		await ok("--profile", "alice", "wait", "--timeout", "3");
+		await ok("--profile", "alice", "wait", "--timeout", "1");
 	},
 	"agx serve": async () => {
 		await ok("--profile", "alice", "serve", "--once", "--no-reply");
