@@ -98,7 +98,7 @@ const FORMS: Array<[string, string, string, number]> = [
 describe("a secret key pasted where no check looks for it does not come back", () => {
 	// Slots that print the value they were given, with no check for a key in them.
 	const PROBES: Array<[string, (value: string) => string[], number]> = [
-		["config show --profile (stdout)", (value) => ["config", "show", "--profile", value], EXIT.ok],
+		["room forget <channelId> (stdout)", (value) => ["room", "forget", value], EXIT.ok],
 		["gateway --port (stderr)", (value) => ["gateway", "--port", value], EXIT.usage],
 		["config set <key> (stderr)", (value) => ["config", "set", value, "x"], EXIT.usage],
 	];
@@ -115,10 +115,10 @@ describe("a secret key pasted where no check looks for it does not come back", (
 	}
 
 	it("--json prints one JSON document with the key replaced inside it", async () => {
-		const run = await agx("--json", "config", "show", "--profile", NSEC);
-		expect(JSON.parse(run.stdout).profile).toBe(MARK);
-		const sentence = await agx("--json", "config", "show", "--profile", `my key is ${NSEC} and please keep it safe`);
-		expect(JSON.parse(sentence.stdout).profile).toBe(`my key is ${MARK} and please keep it safe`);
+		const run = await agx("--json", "room", "forget", NSEC);
+		expect(JSON.parse(run.stdout).room).toBe(MARK);
+		const sentence = await agx("--json", "room", "forget", `my key is ${NSEC} and please keep it safe`);
+		expect(JSON.parse(sentence.stdout).room).toBe(`my key is ${MARK} and please keep it safe`);
 	});
 
 	it("the message around the replaced key is the message it always was", async () => {
@@ -162,12 +162,12 @@ describe("ordinary messages, help and exit codes do not change", () => {
 		expect((await agx("identity", "new")).code).toBe(EXIT.ok);
 		const own = loadIdentityFile("default");
 		expect((await agx("identity", "export", "--yes")).code).toBe(EXIT.ok);
-		const run = await agx(own.secretKeyHex);
+		const run = await agx("whoami", own.secretKeyHex);
 		expect(run.code).toBe(1);
 		expect(run.stderr.toLowerCase()).not.toContain(own.secretKeyHex);
 		// Any run of 56 or more hex digits in a parser error is replaced, so the net is not reached.
 		expect(run.stderr).toBe(
-			"error: the command line may contain a secret key (a run of 56 or more hex digits), so the error that quotes it is not shown. Check the arguments with `agx --help`.\n",
+			"error: too many arguments for 'whoami'. Expected 0 arguments but got 1: the words may contain a secret key and are not shown.\n",
 		);
 	});
 
@@ -176,11 +176,12 @@ describe("ordinary messages, help and exit codes do not change", () => {
 		const own = loadIdentityFile("default");
 		expect((await agx("identity", "export", "--yes")).code).toBe(EXIT.ok);
 		parserHexBranch.off = true;
-		for (const args of [[own.secretKeyHex], [own.secretKeyHex.toUpperCase()], ["identity", own.secretKeyHex]]) {
+		// `whoami <hex>`: an unknown-command error with a key is replaced by a second rule that has no switch.
+		for (const args of [["whoami", own.secretKeyHex], ["whoami", own.secretKeyHex.toUpperCase()]]) {
 			const run = await agx(...args);
 			expect(run.code).toBe(1);
 			// The error is the parser's own (so the hex branch was the one switched off), with the key taken out of it.
-			expect(run.stderr).toMatch(/^error: unknown command '.*'/);
+			expect(run.stderr).toMatch(/^error: too many arguments for 'whoami'/);
 			expect(run.stderr).toContain(MARK);
 			expect(decoded(run.stderr).toLowerCase()).not.toContain(own.secretKeyHex);
 		}
@@ -274,7 +275,7 @@ describe("agx identity export prints the key on purpose; the same text from any 
 		// The export has just read the identity file, so the profile's own key is known now.
 		expect((await agx("identity", "export", "--yes")).stdout).toBe(`${nsec}\n`);
 		for (const form of [own.secretKeyHex, own.secretKeyHex.toUpperCase(), nsec, nsec.toUpperCase(), `nostr:${nsec}`]) {
-			const run = await agx("config", "show", "--profile", form);
+			const run = await agx("room", "forget", form);
 			expect(run.stdout).not.toContain(own.secretKeyHex);
 			expect(run.stdout.toLowerCase()).not.toContain(own.secretKeyHex);
 			expect(leakedPart(run.stdout, nsec, 5)).toBeNull();
