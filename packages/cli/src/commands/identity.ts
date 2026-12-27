@@ -272,8 +272,7 @@ export function identityAllowListCommand(options: IdentityOptions): void {
 	// An entry that is not a valid peer key may be a secret key pasted in by
 	// mistake, so it is named by its place in the list (counted from 1, as
 	// `agx doctor` counts) and its text is never printed. A peer key is 32 bytes
-	// (64 hex characters); `normalizePubkey` also accepts an npub that carries
-	// another number of bytes, so the length is checked here.
+	// (64 hex characters), which `normalizePubkey` requires; the length check is a second guard.
 	const allow: string[] = [];
 	const invalidPositions: number[] = [];
 	for (const [index, entry] of profile.allow.entries()) {

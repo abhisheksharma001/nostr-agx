@@ -131,8 +131,8 @@ export function configShowCommand(options: ConfigOptions): void {
 	// An entry of `allow` that is not a valid peer key may be a secret key pasted in
 	// by mistake, so `--json` leaves it out and names it by its place in the saved
 	// list (counted from 1, as `agx doctor` counts) instead of printing its text. A
-	// peer key is 32 bytes (64 hex characters); `normalizePubkey` also accepts an
-	// npub that carries another number of bytes, so the length is checked here.
+	// peer key is 32 bytes (64 hex characters), which `normalizePubkey` requires; the
+	// length check is a second guard.
 	const allow: string[] = [];
 	const invalidPositions: number[] = [];
 	for (const [index, entry] of profile.allow.entries()) {
