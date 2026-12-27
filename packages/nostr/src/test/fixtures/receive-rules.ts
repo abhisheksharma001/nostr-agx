@@ -249,9 +249,7 @@ export const VECTORS: Vector[] = [
 		build: () => buildWrap({ wrapTo: OTHER }),
 		direct: { na: "unwrapRumor does not read the wrap's tags" },
 		poll: "ignore",
-		listen: {
-			gap: "listenEvents has no wrap p-tag check of its own; it relies on nostr-tools' matchFilters",
-		},
+		listen: "ignore",
 	},
 	{
 		name: "R3 seal kind is not 13",
