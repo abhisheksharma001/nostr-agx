@@ -175,6 +175,26 @@ describe("AgxClient resends a result that did not publish (NOS-9)", () => {
 		await h.client.stop();
 	});
 
+	it("waits exactly 1 s, then 4 s, then 16 s before each resend", async () => {
+		const republish = vi.fn(async () => ({ ok: false }));
+		const h = harness({
+			firstPublish: (status) =>
+				status === "completed"
+					? failedWithHandle(republish)
+					: { ok: true, eventId: "x", contextId: "task-1" },
+		});
+
+		await h.run(async () => "done");
+
+		for (const [index, wait] of [1000, 4000, 16_000].entries()) {
+			await vi.advanceTimersByTimeAsync(wait - 1);
+			expect(republish).toHaveBeenCalledTimes(index);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(republish).toHaveBeenCalledTimes(index + 1);
+		}
+		await h.client.stop();
+	});
+
 	it("counts a resend that throws as a failed try", async () => {
 		const republish = vi.fn(async (): Promise<{ ok: boolean }> => {
 			throw new Error("socket closed");
