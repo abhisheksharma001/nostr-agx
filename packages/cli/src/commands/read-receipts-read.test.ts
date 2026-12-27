@@ -10,6 +10,7 @@ import { effectiveProfile } from "../lib/config.js";
 import { EXIT } from "../lib/errors.js";
 import { startGateway } from "../lib/gateway/gateway.js";
 import { loadIdentity } from "../lib/identity.js";
+import { sendOwedReadReceipts } from "../lib/inbox.js";
 import { acquireLock } from "../lib/lock.js";
 import { toHexPubkey } from "../lib/peer.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
@@ -353,5 +354,67 @@ describe("task messages get no read receipt", () => {
 		expect(inbound()[0]!.readAt).not.toBeNull();
 		await runs["agx inbox"]!(spy);
 		expect(reads(spy)).toEqual([]);
+	});
+});
+
+describe("the queue gives up, stays small and never holds up the poll", () => {
+	/** Alice's store with these message ids owed a receipt, all to bob unless a peer is given. */
+	async function owing(ids: string[], peer = npub.bob!): Promise<MessageStore> {
+		await setting("on");
+		const store = new MessageStore(profileDir("alice"));
+		for (const id of ids) {
+			store.oweReadReceipt({ id, peer, contextId: "thread", readAt: new Date().toISOString() });
+		}
+		store.flush();
+		return store;
+	}
+
+	const send = (store: MessageStore, publishReceipt: () => Promise<unknown>, debug = vi.fn()) =>
+		sendOwedReadReceipts({
+			profileName: "alice",
+			store,
+			transport: { publishReceipt: publishReceipt as never },
+			allowed: new Set([toHexPubkey(npub.bob!, "peer")]),
+			logger: { debug, info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+		});
+
+	const stillOwed = () => new MessageStore(profileDir("alice")).owedReadReceipts().map((owed) => owed.id);
+
+	it("drops an entry whose peer will not parse", async () => {
+		const store = await owing(["one"], "not-a-key");
+		const publish = vi.fn(async () => ({ ok: true }));
+		const debug = vi.fn();
+		await send(store, publish, debug);
+		expect(publish).not.toHaveBeenCalled();
+		expect(stillOwed()).toEqual([]);
+		expect(debug).toHaveBeenCalledTimes(1);
+	});
+
+	it("drops an entry after three failed sends, with one debug log", async () => {
+		await owing(["one"]);
+		const publish = vi.fn(async () => ({ ok: false }));
+		const debug = vi.fn();
+		for (const left of [["one"], ["one"], [], []]) {
+			// A fresh store each time, so the count has to survive on disk.
+			await send(new MessageStore(profileDir("alice")), publish, debug);
+			expect(stillOwed()).toEqual(left);
+		}
+		expect(publish).toHaveBeenCalledTimes(3);
+		expect(debug).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps at most 500, dropping the oldest", async () => {
+		await owing(Array.from({ length: 502 }, (_, i) => `id-${i}`));
+		const owed = stillOwed();
+		expect(owed).toHaveLength(500);
+		expect(owed[0]).toBe("id-2");
+	});
+
+	it("returns when a send hangs, and keeps the rest for later", async () => {
+		const store = await owing(["one", "two"]);
+		const publish = vi.fn(() => new Promise<never>(() => {}));
+		await send(store, publish);
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(stillOwed().sort()).toEqual(["one", "two"]);
 	});
 });
