@@ -4,7 +4,9 @@ import { join } from "node:path";
 import type { SpawnedAgent, SpawnProvider } from "./activity.js";
 import { updateProfile, type Profile } from "./config.js";
 import { loadIdentityFile } from "./identity.js";
+import { errLine, outLine } from "./output.js";
 import { profileDir } from "./paths.js";
+import { scrubOutput } from "./scrub.js";
 import { loadTailscaleSecret } from "./tailscale/credentials.js";
 
 /**
@@ -305,7 +307,7 @@ export class LocalSpawnProvider implements SpawnProvider {
 				rest = lines.pop() ?? "";
 				for (const line of lines) {
 					if (line.trim()) {
-						console.log(`[spawn:${spec.capability}] ${line}`);
+						outLine(`[spawn:${spec.capability}] ${line}`);
 					}
 				}
 			};
@@ -313,10 +315,11 @@ export class LocalSpawnProvider implements SpawnProvider {
 			child.stderr?.on("data", echo);
 			child.on("close", (code) => {
 				if (rest.trim()) {
-					console.log(`[spawn:${spec.capability}] ${rest}`);
+					outLine(`[spawn:${spec.capability}] ${rest}`);
 				}
 				if (code !== null && code !== 0) {
-					console.error(`[spawn:${spec.capability}] exited with ${code}:\n${output.slice(-2000)}`);
+					// Scrubbed before it is cut: a cut through a key would leave its tail with no `nsec1` to know it by.
+					errLine(`[spawn:${spec.capability}] exited with ${code}:\n${scrubOutput(output).slice(-2000)}`);
 				}
 			});
 			const readyMarker = this.options.readyMarker ?? "watching for messages";

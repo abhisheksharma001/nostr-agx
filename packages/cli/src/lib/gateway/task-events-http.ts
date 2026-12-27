@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { scrubbedJson } from "../scrub.js";
 import { ApiError } from "./http.js";
 import type { TaskEventStreams } from "./task-events.js";
 
@@ -137,7 +138,7 @@ export function serveTaskEvents(
 		res.end();
 	};
 	const writeEvent = (eventId: number, event: string, data: Record<string, unknown>) => {
-		res.write(`id: ${eventId}\nevent: ${event}\ndata: ${JSON.stringify({ taskId: id, ...data })}\n\n`);
+		res.write(`id: ${eventId}\nevent: ${event}\ndata: ${scrubbedJson({ taskId: id, ...data })}\n\n`);
 		lastId = eventId;
 	};
 	const flush = () => {

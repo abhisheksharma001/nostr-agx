@@ -7,7 +7,7 @@ import {
 } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
 import { authError, configError, remoteError, usageError } from "../lib/errors.js";
-import { heading, info, isJsonMode, json, kv, notice } from "../lib/output.js";
+import { errLine, heading, info, isJsonMode, json, kv, notice } from "../lib/output.js";
 import { readPromptLine, readSecretLine, stdinIsTTY } from "../lib/stdin.js";
 import {
 	displayTailscaleProxyUrl,
@@ -223,11 +223,11 @@ async function chooseTailnet(
 			`Available: ${available}\n  Or re-run with:\n    agx tailscale enable --ellaworx --tailnet <name>`,
 		);
 	}
-	console.error(
+	errLine(
 		`\nThis organization has ${tailnets.length} Ellaworx tailnets. Which one should this profile join?`,
 	);
 	tailnets.forEach((tailnet, index) => {
-		console.error(`  ${index + 1}. ${tailnetLabel(tailnet)}`);
+		errLine(`  ${index + 1}. ${tailnetLabel(tailnet)}`);
 	});
 	const answer = await readPromptLine();
 	const byNumber = /^(\d+)$/.exec(answer);
