@@ -167,6 +167,11 @@ function storeEvent(
 		applyDeletion(store, ev);
 	}
 	store.events.unshift(ev);
+	// Newest arrival first, so the end is what has been held longest. Not `created_at`,
+	// which a gift wrap backdates on purpose.
+	if (store.events.length > MAX_STORED_EVENTS) {
+		store.events.pop();
+	}
 	return { accepted: true };
 }
 
@@ -240,6 +245,33 @@ export interface RunningRelay {
 
 /** Largest frame accepted, twice the 64 KiB an AGX event may be. `ws` allows 100 MiB by default. */
 const MAX_FRAME_BYTES = 128 * 1024;
+
+/** Caps that keep one client from stalling the relay or filling its memory. */
+const MAX_FILTERS = 10;
+const MAX_FILTER_KEYS = 32;
+const MAX_FILTER_VALUES = 256;
+const MAX_SUBSCRIPTIONS = 32;
+const MAX_STORED_EVENTS = 50_000;
+
+/** Why a REQ's filters are more than the relay takes, or null. */
+function refusedFilters(filters: unknown[]): string | null {
+	if (filters.length > MAX_FILTERS) {
+		return "error: too many filters";
+	}
+	for (const filter of filters) {
+		if (filter === null) {
+			return "error: invalid filter";
+		}
+		const values = Object.values(filter as Record<string, unknown>);
+		if (values.length > MAX_FILTER_KEYS) {
+			return "error: too many filter keys";
+		}
+		if (values.some((value) => Array.isArray(value) && value.length > MAX_FILTER_VALUES)) {
+			return "error: too many values in a filter";
+		}
+	}
+	return null;
+}
 
 interface RelaySubscription {
 	socket: WebSocket;
@@ -339,6 +371,17 @@ function attach(
 				const previous = connectionSubscriptions.get(subId);
 				if (previous) {
 					subscriptions.delete(previous);
+				}
+				const refused =
+					refusedFilters(filters) ??
+					(!previous && connectionSubscriptions.size >= MAX_SUBSCRIPTIONS
+						? "error: too many subscriptions"
+						: null);
+				if (refused) {
+					// CLOSED ends the id, so a subscription that had it goes too.
+					connectionSubscriptions.delete(subId);
+					socket.send(JSON.stringify(["CLOSED", subId, refused]));
+					return;
 				}
 				const subscription = { socket, id: subId, filters };
 				connectionSubscriptions.set(subId, subscription);

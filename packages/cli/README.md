@@ -173,6 +173,10 @@ but two keypairs and a relay.
 every web page's does. To test a browser-based client against it, start it with
 `agx relay --allow-browser`; any site you have open can then connect too.
 
+It also has fixed limits: 128 KiB per frame, 10 filters per `REQ`, 32 keys per
+filter, 256 values per list, 32 subscriptions per connection, and 50,000 stored
+events (the one that arrived first is dropped).
+
 ```bash
 # terminal 1
 agx relay
