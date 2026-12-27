@@ -6,7 +6,7 @@
  * The privacy rule under test: with the setting off, alice publishes nothing
  * at all. That is checked twice, on the transport call and on the relay itself.
  */
-import { decodeNpub, NostrTransport } from "@nostr-agx/nostr";
+import { NostrTransport } from "@nostr-agx/nostr";
 import { TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import { writeFileSync } from "node:fs";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,7 @@ import { startGateway } from "../lib/gateway/gateway.js";
 import { loadIdentity } from "../lib/identity.js";
 import { deliveredReceiptSender } from "../lib/inbox.js";
 import { configPath, profileDir } from "../lib/paths.js";
+import { toHexPubkey } from "../lib/peer.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
 import { createAgxSync } from "../lib/ui/agx-sync.js";
@@ -107,7 +108,7 @@ const paths: Record<string, (text: string) => Promise<void>> = {
 			profile,
 			identity: loadIdentity("alice"),
 			store,
-			allowed: new Set(profile.allow.map((entry) => (entry.startsWith("npub") ? decodeNpub(entry)! : entry))),
+			allowed: new Set(profile.allow.map((entry) => toHexPubkey(entry, "allowlist entry"))),
 			verbose: false,
 		});
 		try {
