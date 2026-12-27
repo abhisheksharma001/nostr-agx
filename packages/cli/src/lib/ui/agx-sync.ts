@@ -1,6 +1,6 @@
 import { AgxClient } from "@nostr-agx/core";
 import type { Identity } from "../identity.js";
-import { createCollector } from "../inbox.js";
+import { createCollector, deliveredReceiptSender } from "../inbox.js";
 import { probeRelay } from "../relay-probe.js";
 import { FileSeenStore, loadState, updateState } from "../state.js";
 import type { MessageStore } from "../store/message-store.js";
@@ -30,11 +30,15 @@ export async function createAgxSync(options: {
 	verbose: boolean;
 }): Promise<AgxSync> {
 	const logger = makeLogger(options.verbose);
-	const collector = createCollector({ store: options.store, allowed: options.allowed });
 	const seen = new FileSeenStore(options.profileName);
 	const state = loadState(options.profileName);
 	const transport = await createTransport(options.profile, options.identity, logger, {
 		profileName: options.profileName,
+	});
+	const collector = createCollector({
+		store: options.store,
+		allowed: options.allowed,
+		sendDelivered: deliveredReceiptSender(options.profileName, transport),
 	});
 	const client = new AgxClient({
 		transport,
@@ -46,6 +50,7 @@ export async function createAgxSync(options: {
 		authorize: () => false,
 		onMessage: (msg) => {
 			collector.onMessage(msg);
+			return collector.acknowledge(msg);
 		},
 		onReceipt: (receipt) => {
 			collector.onReceipt(receipt);

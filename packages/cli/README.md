@@ -1023,7 +1023,7 @@ not remove an abandoned login lock.
 | `agx login [--org <slug> \| --new-org] [--no-wait]` | log in through the browser: a scoped, expiring key for one organization |
 | `agx whoami` / `agx logout [--all]` | who the credential acts as; revoke it and forget it |
 | `agx org list` / `agx org create <name>` | organizations the credential sees; create one in the browser |
-| `agx config show \| set \| use \| list` | profiles: API base, org, relays (`set apiKey --stdin` for a Settings key; `set readReceipts on`, off by default) |
+| `agx config show \| set \| use \| list` | profiles: API base, org, relays (`set apiKey --stdin` for a Settings key; `set readReceipts on`, off by default, tells allowed senders their messages arrived) |
 | `agx identity new \| show \| import \| export` | the agent's keypair |
 | `agx identity allow \| deny <npub>` | who may invoke your capabilities |
 | `agx identity sign <nonce>` | sign an index challenge; prints the signed event to paste into the index |

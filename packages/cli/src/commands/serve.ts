@@ -17,7 +17,7 @@ import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
-import { createCollector } from "../lib/inbox.js";
+import { createCollector, deliveredReceiptSender } from "../lib/inbox.js";
 import { acquireLock } from "../lib/lock.js";
 import {
 	neutralizeControls,
@@ -556,6 +556,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const collector = createCollector({
 		store,
 		allowed,
+		sendDelivered: deliveredReceiptSender(profileName, transport),
 		onError: (error) => warn(`A message could not be stored and will be retried: ${error instanceof Error ? error.message : String(error)}`),
 	});
 	const stats = { ...state.stats };
@@ -639,6 +640,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			})) {
 				say(line);
 			}
+			await collector.acknowledge(msg);
 
 			// A task-labelled message only reaches here when no handler consumed it.
 			// `contentType` is peer-supplied, so this is a hint for the reader, not a

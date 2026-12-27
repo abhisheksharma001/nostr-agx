@@ -4,7 +4,7 @@
 
 ### Added
 
-- A profile setting `readReceipts`, off by default: `agx config set readReceipts on|off`. `agx config show` lists it when it is on (`--json` always has the field).
+- A profile setting `readReceipts`, off by default: `agx config set readReceipts on|off`. `agx config show` lists it when it is on (`--json` always has the field). When it is on, `agx inbox`, `agx wait`, `agx serve`, `agx ui` and `agx gateway` send the sender a `delivered` receipt for each newly stored plain message from an allowed sender.
 - `@nostr-agx/n8n-nodes-agx`: added the optional **Validate Against Skill Schema** (`validate`, off by default) option under `Task → Request → Options` to preflight payloads against the peer's advertised `inputSchema` before sending, surfacing `AgxInvalidInputError` as a `NodeOperationError` without publishing.
 - Agent Cards can say which encryption schemes their agent can receive, and a send reads that list. `@nostr-agx/core`'s `AgxPeerCard` has an optional `encryption` list, `@nostr-agx/nostr` exports `chooseEncryption`, `SUPPORTED_ENCRYPTION` and `AgxNoCommonEncryptionError`, and `@nostr-agx/core` exports `AgxPublishRefusedError` and the `AgxPublishRefusalCode` type. The `publishMessage` result can carry `code: "no_common_encryption"`.
 

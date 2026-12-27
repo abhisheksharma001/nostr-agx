@@ -1,6 +1,7 @@
-import type { AgxIncomingMessage, AgxIncomingReceipt } from "@nostr-agx/core";
+import { type AgxIncomingMessage, type AgxIncomingReceipt, type AgxTransport, TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import kleur from "kleur";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
+import { effectiveProfile } from "./config.js";
 import { neutralizeControls } from "./inbound-lines.js";
 import { shortNpub } from "./output.js";
 import { toDisplayNpub } from "./peer.js";
@@ -84,6 +85,33 @@ function messageTime(msg: AgxIncomingMessage, now: Date): string {
 }
 
 /**
+ * Tells the sender of a plain message that it arrived, if this profile opted in
+ * with `readReceipts`. The setting is read at send time, so turning it off stops
+ * a process that is already running, and a profile that cannot be read sends
+ * nothing. Task traffic is left to the task path, which has its own receipt.
+ * Best effort: the message is already stored, so a failure is not raised.
+ */
+export function deliveredReceiptSender(
+	profileName: string,
+	transport: Pick<AgxTransport, "publishReceipt">,
+): (msg: AgxIncomingMessage) => Promise<void> {
+	return async (msg) => {
+		try {
+			if (msg.contentType === TASK_CONTENT_TYPE || !effectiveProfile(profileName).readReceipts) {
+				return;
+			}
+			await transport.publishReceipt(msg.from, {
+				refEventId: msg.eventId,
+				contextId: msg.contextId,
+				status: "delivered",
+			});
+		} catch {
+			// Nothing to undo; the sender's copy stays at `sent`.
+		}
+	};
+}
+
+/**
  * Sorts what a poll delivers into the store. Nothing here replies or runs a
  * task: a sender on the allowlist is stored, anyone else is held with their text.
  */
@@ -92,6 +120,8 @@ export function createCollector(options: {
 	/** Hex pubkeys on the profile allowlist. */
 	allowed: ReadonlySet<string>;
 	now?: () => Date;
+	/** See {@link deliveredReceiptSender}. Used only by `acknowledge`. */
+	sendDelivered?: (msg: AgxIncomingMessage) => Promise<void>;
 	/** Called when a message could not be stored; the error is then rethrown so the core retries it. */
 	onError?: (error: unknown, msg: AgxIncomingMessage) => void;
 }) {
@@ -99,6 +129,8 @@ export function createCollector(options: {
 	const stored: StoredMessage[] = [];
 	const heldNow = new Set<string>();
 	const receipts: InboxReceipt[] = [];
+	/** Stored by this run and not acknowledged yet. Held senders never get in. */
+	const unacknowledged = new WeakSet<AgxIncomingMessage>();
 
 	function sort(msg: AgxIncomingMessage): HoldResult | "stored" {
 		const peer = toDisplayNpub(msg.from);
@@ -112,6 +144,7 @@ export function createCollector(options: {
 		};
 		if (options.allowed.has(msg.from)) {
 			if (options.store.addInbound(input)) {
+				unacknowledged.add(msg);
 				const saved = options.store.listMessages().find((m) => m.id === msg.eventId);
 				if (saved) {
 					stored.push(saved);
@@ -134,6 +167,15 @@ export function createCollector(options: {
 			} catch (error) {
 				options.onError?.(error, msg);
 				throw error;
+			}
+		},
+		/**
+		 * Call after `onMessage`. Sends a `delivered` receipt only if that call
+		 * newly stored the message, so never for a held sender or a repeat.
+		 */
+		async acknowledge(msg: AgxIncomingMessage): Promise<void> {
+			if (unacknowledged.delete(msg)) {
+				await options.sendDelivered?.(msg);
 			}
 		},
 		/**

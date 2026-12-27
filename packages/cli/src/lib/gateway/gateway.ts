@@ -16,7 +16,7 @@ import {
 import { toNpub } from "@nostr-agx/nostr";
 import { effectiveProfile } from "../config.js";
 import { loadIdentity } from "../identity.js";
-import { createCollector } from "../inbox.js";
+import { createCollector, deliveredReceiptSender } from "../inbox.js";
 import { acquireLock } from "../lock.js";
 import { gatewayRequesterSeenPath, profileDir } from "../paths.js";
 import { toHexPubkey } from "../peer.js";
@@ -188,6 +188,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 		const collector = createCollector({
 			store,
 			allowed,
+			sendDelivered: deliveredReceiptSender(name, transport),
 			onError: (error) =>
 				log(`A message could not be stored and will be retried: ${error instanceof Error ? error.message : String(error)}`),
 		});
@@ -397,6 +398,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 				for (const { subscription, allowed: ok } of subscriptions.forEvent("message", msg.from, msg.sentAt ?? msg.createdAt)) {
 					queue.enqueue(subscription, messageEvent(msg, ok), msg.eventId);
 				}
+				return collector.acknowledge(msg);
 			},
 			onReceipt: (receipt: AgxIncomingReceipt) => {
 				collector.onReceipt(receipt);
