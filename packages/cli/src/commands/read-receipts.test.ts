@@ -8,12 +8,14 @@
  */
 import { decodeNpub, NostrTransport } from "@nostr-agx/nostr";
 import { TASK_CONTENT_TYPE } from "@nostr-agx/core";
+import { writeFileSync } from "node:fs";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectiveProfile } from "../lib/config.js";
 import { EXIT } from "../lib/errors.js";
 import { startGateway } from "../lib/gateway/gateway.js";
 import { loadIdentity } from "../lib/identity.js";
-import { profileDir } from "../lib/paths.js";
+import { deliveredReceiptSender } from "../lib/inbox.js";
+import { configPath, profileDir } from "../lib/paths.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
 import { createAgxSync } from "../lib/ui/agx-sync.js";
@@ -228,5 +230,35 @@ describe("delivered receipts, the edges", () => {
 			await gateway.close();
 		}
 		expect(receipts).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("deliveredReceiptSender on its own", () => {
+	const message = {
+		from: "11".repeat(32),
+		eventId: "22".repeat(32),
+		createdAt: 1_800_000_000,
+		text: "hello",
+		contextId: "context",
+		messageId: "message",
+		autoDepth: null,
+		subject: null,
+		contentType: "text/plain",
+	};
+
+	it("never throws when the publish fails", async () => {
+		await ok("--profile", "alice", "config", "set", "readReceipts", "on");
+		const publishReceipt = vi.fn().mockRejectedValue(new Error("relay down"));
+		await expect(deliveredReceiptSender("alice", { publishReceipt })(message)).resolves.toBeUndefined();
+		expect(publishReceipt).toHaveBeenCalledTimes(1);
+	});
+
+	it("sends nothing, and does not throw, when the profile cannot be read", async () => {
+		await ok("--profile", "alice", "config", "set", "readReceipts", "on");
+		const publishReceipt = vi.fn().mockResolvedValue({ ok: true });
+		const send = deliveredReceiptSender("alice", { publishReceipt });
+		writeFileSync(configPath(), "{ not json");
+		await expect(send(message)).resolves.toBeUndefined();
+		expect(publishReceipt).not.toHaveBeenCalled();
 	});
 });
