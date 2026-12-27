@@ -677,6 +677,11 @@ export class NostrTransport implements AgxTransport {
 		// including one that withdrew hybrid.
 		const learned = this.learnedKey(recipient);
 		if (learned && (!view || learned.at > view.createdAt)) {
+			// The card still counts as a card sighting (kept tier) when it lists
+			// hybrid with a key, as on the path below (B-144).
+			if (view?.mlKem768PublicKey && view.schemes?.includes(HYBRID_ENCRYPTION)) {
+				this.recordSighting(recipient, view.createdAt);
+			}
 			return { scheme: HYBRID_ENCRYPTION, recipientMlKemPublicKey: learned.key };
 		}
 		const scheme = chooseEncryption(view?.schemes, this.encryption);
