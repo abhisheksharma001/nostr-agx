@@ -18,6 +18,9 @@ const NSEC = nip19.nsecEncode(hexToBytes(createIdentity().secretKeyHex));
 /** The whole of what is printed instead. Pinned exactly, so it cannot be edited into one that shows part of the key. */
 const HIDDEN =
 	"error: the command line may contain a secret key (a run of 56 or more hex digits), so the error that quotes it is not shown. Check the arguments with `agx --help`.\n";
+/** For an unknown command or option the message is the one already on main (#61). */
+const HIDDEN_NAME =
+	"error: a long hex string that may be a secret key sits where a command or option name belongs, so the error that quotes it is not shown. Check the arguments with `agx --help`.\n";
 /** What "too many arguments" prints when the words typed hold a run: commander's own text up to the colon, then one fixed phrase. */
 const TOO_MANY = (command: string, expected: number, got: number): string =>
 	`error: too many arguments for '${command}'. Expected ${expected} argument${expected === 1 ? "" : "s"} but got ${got}: the words may contain a secret key and are not shown.\n`;
@@ -72,7 +75,8 @@ describe("a run of hex digits on a command line the parser rejects", () => {
 		const result = await agx(...args);
 		expect(result.code).toBe(1);
 		expect(result.stdout).toBe("");
-		expect(result.stderr).toBe(HIDDEN);
+		// Two rows are not an unknown command or option (an invalid choice, and escapes that hold no run as typed).
+		expect(result.stderr).toBe(/choice option|%xx/.test(_name) ? HIDDEN : HIDDEN_NAME);
 		for (const out of [result.stdout, result.stderr]) {
 			expect(out).not.toContain(HEX);
 			expect(leakedPart(out, HEX)).toBeNull();
