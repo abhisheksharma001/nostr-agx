@@ -420,7 +420,9 @@ Limits.
   Implementations **MUST NOT** log or persist seals.
 - The card's `ek` is vouched for by a secp256k1 signature only. Someone who can forge that signature
   **when a message is sent** can substitute their own `ek`. Messages sent before secp256k1 falls keep
-  their protection.
+  their protection. The card is not the only route: the `agx-mlkem768` tag in a rumor is vouched for
+  by the seal's secp256k1 signature only, and a message newer than the card is answered to that key,
+  so the same forger can also plant an `ek` with a forged message.
 - The ML-KEM key is static: there is no forward secrecy, as with NIP-44 today. Losing the key loses
   every message sealed to it. A replaced key **SHOULD** be kept, for opening only, until every wrap
   sealed to it has expired (reference CLI: up to 3 replaced keys, each for 31 days). An owner **MAY**

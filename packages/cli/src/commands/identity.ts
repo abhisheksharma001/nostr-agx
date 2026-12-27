@@ -9,7 +9,6 @@ import {
 import kleur from "kleur";
 import {
 	effectiveProfile,
-	getProfile,
 	resolveProfileName,
 	updateProfile,
 } from "../lib/config.js";
@@ -480,8 +479,11 @@ export function identityNewCommand(options: IdentityOptions): void {
 		throw alreadyHasIdentity(profileName, NEW_REMEDIATION);
 	}
 	const identity = createIdentity("generated");
-	saveNewIdentity(profileName, identity, options, "new");
+	// The ML-KEM key is replaced BEFORE the identity is saved (B-146): a run
+	// that stops between the two writes then leaves the old identity with a
+	// fresh key, never the new identity with the old one.
 	const mlKemReplaced = replaceMlKemKeyForNewIdentity(profileName);
+	saveNewIdentity(profileName, identity, options, "new");
 
 	heading("identity created");
 	kv("profile", profileName);
@@ -542,10 +544,12 @@ export async function identityImportCommand(
 	} catch {
 		previous = undefined;
 	}
+	// Another identity than before: it must not advertise the old ML-KEM key.
+	// Replaced BEFORE the identity is saved, as in `identity new` (B-146).
+	const mlKemReplaced = previous !== identity.publicKey && replaceMlKemKeyForNewIdentity(profileName);
 	saveNewIdentity(profileName, identity, options, "import");
 	ok(`Imported identity ${identity.npub} into profile "${profileName}".`);
-	// Another identity than before: it must not advertise the old ML-KEM key.
-	if (previous !== identity.publicKey && replaceMlKemKeyForNewIdentity(profileName)) {
+	if (mlKemReplaced) {
 		ok("Replaced the ML-KEM key too (the old one stays with the old identity).");
 	}
 	json({ npub: identity.npub, pubkey: identity.publicKey });
@@ -615,12 +619,10 @@ export function identityAllowCommand(
 	options: IdentityOptions,
 ): void {
 	const profileName = resolveProfileName(options.profile);
-	const profile = getProfile(profileName);
-	const next = new Set(profile.allow);
-	for (const peer of peers) {
-		next.add(toHexPubkey(peer, "peer"));
-	}
-	updateProfile(profileName, { allow: [...next] });
+	// Checked before anything is written, so a bad peer changes nothing.
+	const added = peers.map((peer) => toHexPubkey(peer, "peer"));
+	// The list is extended as it is on disk when the config lock is held, not as it was read earlier.
+	updateProfile(profileName, (profile) => ({ allow: [...new Set([...profile.allow, ...added])] }));
 	for (const peer of peers) {
 		ok(`Allowed ${toDisplayNpub(peer)}`);
 	}
@@ -634,11 +636,10 @@ export function identityDenyCommand(
 	options: IdentityOptions,
 ): void {
 	const profileName = resolveProfileName(options.profile);
-	const profile = getProfile(profileName);
 	const remove = new Set(peers.map((p) => toHexPubkey(p, "peer")));
-	updateProfile(profileName, {
+	updateProfile(profileName, (profile) => ({
 		allow: profile.allow.filter((hex) => !remove.has(hex)),
-	});
+	}));
 	for (const peer of peers) {
 		ok(`Removed ${toDisplayNpub(peer)} from the allowlist.`);
 	}

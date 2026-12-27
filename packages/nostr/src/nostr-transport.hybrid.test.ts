@@ -1233,3 +1233,87 @@ describe("what the card cache keeps, with this agent's own list", () => {
 		expect(publishToRelays).not.toHaveBeenCalled();
 	});
 });
+
+// B-144 (S-PQT-4 gap 1, SPEC: a signed card listing hybrid is a sighting kept
+// in the tier that never drops entries). When the peer's hybrid message is
+// newer than its card, the reply uses the message's key, and the card must
+// still be saved as a card sighting. Otherwise the peer sits only in the
+// droppable "answered" tier, and answering a flood of strangers pushes it
+// out, and its key out of the key list: a later process is back to first
+// contact and sends nip44 when the card is hidden.
+describe("B-144: a card that lists hybrid is a card sighting even when a newer message decides the key", () => {
+	const now = () => Math.floor(Date.now() / 1000);
+
+	async function keyedMessage(fromSecret: Uint8Array, toSecret: Uint8Array, createdAt: number) {
+		const { event } = await signMessageEvent({
+			signer: localSigner(fromSecret),
+			recipientPubkey: getPublicKey(toSecret),
+			text: "request",
+			nowSec: createdAt,
+			encryption: HYBRID_ENCRYPTION,
+			recipientMlKemPublicKey: ourKem.publicKey,
+			senderMlKemPublicKey: generateMlKemKeyPair().publicKey,
+		});
+		return event;
+	}
+
+	it("keeps the peer when answered strangers flood the droppable tier and the key list", { timeout: 30_000 }, async () => {
+		const secret = generateSecretKey();
+		const store = createMemoryHybridSeenStore({ maxPeers: 10, maxAnsweredPeers: 2, maxKeys: 2 });
+		pollInbox.mockResolvedValue({
+			events: [await keyedMessage(peerSecret, secret, now() - 100)],
+			complete: true,
+		});
+		const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+		await transport.poll({ since: 0 });
+		// The peer's signed card lists hybrid with a key, and is older than its message.
+		view = hybridCard(1_000);
+		expect((await transport.publishMessage(PEER, { text: "reply" })).ok).toBe(true);
+		expect(sentHybrid()).toBe(true);
+		// Strangers with no card, each answered once.
+		const strangers = [generateSecretKey(), generateSecretKey(), generateSecretKey()];
+		pollInbox.mockResolvedValue({
+			events: await Promise.all(strangers.map((s) => keyedMessage(s, secret, now()))),
+			complete: true,
+		});
+		await transport.poll({ since: 0 });
+		nextWindow();
+		view = null;
+		complete = true;
+		for (const s of strangers) {
+			const r = await transport.publishReceipt(getPublicKey(s), {
+				refEventId: "a".repeat(64),
+				contextId: "c",
+				status: "delivered",
+			});
+			expect(r.ok).toBe(true);
+		}
+		expect(store.get(PEER)).toBeDefined();
+		// Next process: memory gone; every relay answers that there is no card.
+		__resetHybridSeenForTests();
+		nextWindow();
+		const again = await setup({ hybrid: true, secret, seenStore: store });
+		expect((await again.transport.publishMessage(PEER, { text: "b" })).ok).toBe(false);
+	});
+
+	it("does not save an older card as a sighting when it lists only nip44, or hybrid with no key", { timeout: 30_000 }, async () => {
+		const keyedNip44Only: View = { schemes: ["nip44"], mlKem768PublicKey: peerKem.publicKey, createdAt: 1_000 };
+		for (const card of [legacyCard(1_000), keyedNip44Only, { ...hybridCard(1_000), mlKem768PublicKey: null }]) {
+			__resetHybridSeenForTests();
+			nextWindow();
+			const secret = generateSecretKey();
+			const record = vi.fn(() => true);
+			const store: HybridSeenStore = { get: () => undefined, record, forget: () => undefined };
+			pollInbox.mockResolvedValue({
+				events: [await keyedMessage(peerSecret, secret, now() - 100)],
+				complete: true,
+			});
+			const { transport } = await setup({ hybrid: true, secret, seenStore: store });
+			await transport.poll({ since: 0 });
+			view = card;
+			expect((await transport.publishMessage(PEER, { text: "reply" })).ok).toBe(true);
+			expect(record).toHaveBeenCalledWith(PEER, expect.any(Number), { answered: true });
+			expect(record).not.toHaveBeenCalledWith(PEER, 1_000);
+		}
+	});
+});

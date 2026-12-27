@@ -171,6 +171,10 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: (held: () => boole
 				takeOverStale(lockPath, token);
 			}
 		}
+		// Checked on every pass, before any `continue` below (B-145).
+		if (Date.now() >= deadline) {
+			throw new Error("the hybrid-seen file is locked by another agx process");
+		}
 		let seen: string;
 		let age: number;
 		try {
@@ -182,9 +186,6 @@ function withLock<T>(lockPath: string, timeoutMs: number, fn: (held: () => boole
 		if (age > LOCK_STALE_MS) {
 			takeOverStale(lockPath, seen);
 			continue;
-		}
-		if (Date.now() >= deadline) {
-			throw new Error("the hybrid-seen file is locked by another agx process");
 		}
 		sleepSync(LOCK_POLL_MS);
 	}

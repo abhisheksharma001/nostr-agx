@@ -309,6 +309,15 @@ describe("receiving a hybrid seal", () => {
 		});
 		expect(outcome).toEqual({ ok: false, reason: "unopenable" });
 		expect(openInnerCalls.count).toBe(0);
+		// B-147: the spy is connected. The same seal, validly signed, reaches
+		// the ML-KEM layer exactly once, so the 0 above is not vacuous.
+		const valid = await unwrapRumorDetailed({
+			signer: recipient,
+			event: rewrap(seal),
+			mlKemSecretKeys: keys,
+		});
+		expect(valid.ok).toBe(true);
+		expect(openInnerCalls.count).toBe(1);
 	});
 
 	it("rejects a seal whose content was changed after signing", async () => {
