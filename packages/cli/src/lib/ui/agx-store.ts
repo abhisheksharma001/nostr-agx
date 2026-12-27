@@ -35,6 +35,8 @@ export interface AgxStoreOptions {
 	/** Add or remove one entry in the saved profile, leaving the rest as it is on disk. */
 	changeAllow: (hex: string, on: boolean) => void;
 	sync?: () => Promise<SyncResult>;
+	/** The profile's `readReceipts` setting now; marking a thread read then queues `read` receipts. */
+	readReceipts?: () => boolean;
 }
 
 /** The `UiStore` the UI runs on: the real message store plus the profile allowlist. */
@@ -101,7 +103,7 @@ export function createAgxStore(options: AgxStoreOptions): UiStore {
 			return store.getThread(contextId);
 		},
 		markThreadRead(contextId: string): void {
-			if (store.markRead({ contextId }) > 0) {
+			if (store.markRead({ contextId }, { oweReceipt: options.readReceipts?.() === true }) > 0) {
 				commit();
 			}
 		},

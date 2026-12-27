@@ -1,6 +1,6 @@
 import { AgxClient } from "@nostr-agx/core";
 import type { Identity } from "../identity.js";
-import { createCollector, deliveredReceiptSender } from "../inbox.js";
+import { createCollector, deliveredReceiptSender, sendOwedReadReceipts } from "../inbox.js";
 import { probeRelay } from "../relay-probe.js";
 import { FileSeenStore, loadState, updateState } from "../state.js";
 import type { MessageStore } from "../store/message-store.js";
@@ -87,6 +87,7 @@ export async function createAgxSync(options: {
 					options.store.flush();
 					seen.flush();
 					updateState(options.profileName, { cursor, lastPumpAt: new Date().toISOString() });
+					await sendOwedReadReceipts({ ...options, transport });
 				} finally {
 					pulling = false;
 				}

@@ -117,7 +117,7 @@ Activity completed before the deadline returns `timedOut: false`. If the deadlin
 | `threads[].unread` | number | Unread messages |
 | `threads[].lastMessageAt` | string | ISO 8601 |
 
-`agx thread <contextId> --json` returns `agx.thread/1`: `schema`, `contextId`, `contextIdWithheld`, `peer`, `subject` and `messages[]` (the Message shape above). Once a receipt from `peer` has arrived it also has `lastSeenAt`, the ISO 8601 time of the newest one (the text output ends with `last seen <time>`); the peer declares that time, so it is not proof. `--mark-read` marks the shown messages as read.
+`agx thread <contextId> --json` returns `agx.thread/1`: `schema`, `contextId`, `contextIdWithheld`, `peer`, `subject` and `messages[]` (the Message shape above). Once a receipt from `peer` has arrived it also has `lastSeenAt`, the ISO 8601 time of the newest one (the text output ends with `last seen <time>`); the peer declares that time, so it is not proof. `--mark-read` marks the shown messages as read. With `readReceipts` on it also queues a `read` receipt for each received message it marks; the command does not connect, and the next `agx serve`, `inbox`, `wait`, `ui` or `gateway` run sends it.
 
 Samples: [`samples/threads.json`](samples/threads.json), [`samples/thread.json`](samples/thread.json).
 

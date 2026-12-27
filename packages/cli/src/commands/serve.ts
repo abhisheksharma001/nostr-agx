@@ -17,7 +17,7 @@ import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
 import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
-import { createCollector, deliveredReceiptSender } from "../lib/inbox.js";
+import { createCollector, deliveredReceiptSender, sendOwedReadReceipts } from "../lib/inbox.js";
 import { acquireLock } from "../lib/lock.js";
 import {
 	neutralizeControls,
@@ -1294,6 +1294,8 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			}
 			seen.holdFor(state.cursor);
 			persist();
+			// After persist, which picks up what `thread --mark-read` queued meanwhile.
+			await sendOwedReadReceipts({ profileName, store, transport, allowed });
 		} catch (error) {
 			say(
 				kleur.red(

@@ -4,7 +4,7 @@ import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
 import { effectiveProfile } from "./config.js";
 import { neutralizeControls } from "./inbound-lines.js";
 import { shortNpub } from "./output.js";
-import { toDisplayNpub } from "./peer.js";
+import { toDisplayNpub, toHexPubkey } from "./peer.js";
 import type { MessageStore } from "./store/message-store.js";
 import type { HoldResult, StoredMessage } from "./store/types.js";
 import { renderMessageLines } from "./threads.js";
@@ -121,6 +121,63 @@ function receiptSeenTime(incoming: AgxIncomingReceipt, now: Date): string {
 	}
 	const read = Date.parse(readAt);
 	return read <= Date.parse(sent) + CLOCK_SKEW_SEC * 1000 ? new Date(read).toISOString() : sent;
+}
+
+/**
+ * Sends the queued `read` receipts. For the process that holds the profile lock
+ * and has a connected transport. The setting and the allowlist are checked now,
+ * not only when the message was marked: an entry that no longer passes is
+ * dropped for good.
+ *
+ * Each entry leaves the queue, on disk, before it is published, so a crash loses
+ * a receipt rather than sending it twice. A publish that fails puts it back.
+ */
+export async function sendOwedReadReceipts(options: {
+	profileName: string;
+	store: MessageStore;
+	transport: Pick<AgxTransport, "publishReceipt">;
+	/** Hex pubkeys on the allowlist. */
+	allowed: ReadonlySet<string>;
+}): Promise<void> {
+	const { store, transport, allowed } = options;
+	const queued = store.owedReadReceipts();
+	if (queued.length === 0) {
+		return;
+	}
+	let on: boolean;
+	try {
+		on = effectiveProfile(options.profileName).readReceipts;
+	} catch {
+		return;
+	}
+	for (const owed of queued) {
+		if (!store.takeReadReceipt(owed.id)) {
+			continue;
+		}
+		store.flush();
+		if (!on) {
+			continue;
+		}
+		let published = false;
+		try {
+			const to = toHexPubkey(owed.peer, "peer");
+			if (!allowed.has(to)) {
+				continue;
+			}
+			({ ok: published } = await transport.publishReceipt(to, {
+				refEventId: owed.id,
+				contextId: owed.contextId,
+				status: "read",
+				readAt: owed.readAt,
+			}));
+		} catch {
+			// Kept below for the next run.
+		}
+		if (!published) {
+			store.oweReadReceipt(owed);
+			store.flush();
+		}
+	}
 }
 
 /**

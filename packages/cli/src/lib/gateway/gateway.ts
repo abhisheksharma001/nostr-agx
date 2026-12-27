@@ -16,7 +16,7 @@ import {
 import { toNpub } from "@nostr-agx/nostr";
 import { effectiveProfile } from "../config.js";
 import { loadIdentity } from "../identity.js";
-import { createCollector, deliveredReceiptSender } from "../inbox.js";
+import { createCollector, deliveredReceiptSender, sendOwedReadReceipts } from "../inbox.js";
 import { acquireLock } from "../lock.js";
 import { gatewayRequesterSeenPath, profileDir } from "../paths.js";
 import { toHexPubkey } from "../peer.js";
@@ -493,6 +493,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 					}
 					seen.holdFor(cursor);
 					persist();
+					await sendOwedReadReceipts({ profileName: name, store, transport, allowed });
 					lastPollAt = Date.now();
 					if (result.complete) {
 						if (relayWarnedAt !== null) {

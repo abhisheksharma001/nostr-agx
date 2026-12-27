@@ -2,7 +2,7 @@ import { AgxCliError, EXIT } from "../lib/errors.js";
 import { neutralizeControls } from "../lib/inbound-lines.js";
 import { tryAcquireLock } from "../lib/lock.js";
 import { info, json, say, table } from "../lib/output.js";
-import { resolveProfileName } from "../lib/config.js";
+import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { profileDir } from "../lib/paths.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { buildThreadReport, renderThreadLines, THREADS_SCHEMA, threadRows } from "../lib/threads.js";
@@ -39,16 +39,18 @@ export function threadCommand(contextId: string, options: ThreadsOptions): void 
 	if (!options.markRead) {
 		return;
 	}
+	// Only queued here: this command never connects. The next `serve`, `inbox` or `ui` sends it.
+	const oweReceipt = effectiveProfile(profileName).readReceipts;
 	// Marking read writes: do it now if no one holds the lock, else queue it for the holder.
 	const releaseLock = tryAcquireLock(profileName);
 	if (releaseLock === null) {
-		MessageStore.spool(dir, { kind: "read", contextId });
+		MessageStore.spool(dir, { kind: "read", contextId, ...(oweReceipt ? { receipt: true } : {}) });
 		info("Another agx process holds the message store; the thread is marked read when it next saves.");
 		return;
 	}
 	try {
 		const writer = new MessageStore(dir, undefined, { claimSpool: true });
-		writer.markRead({ contextId });
+		writer.markRead({ contextId }, { oweReceipt });
 		writer.flush();
 	} finally {
 		releaseLock();

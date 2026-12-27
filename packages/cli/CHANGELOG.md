@@ -4,6 +4,7 @@
 
 ### Added
 
+- With `readReceipts` on, marking a thread read (`agx thread <id> --mark-read`, or in `agx ui`) sends the sender a `read` receipt, once. Nothing connects at that moment: the receipt is queued in `owed-receipts.json` and sent by the next `agx serve`, `inbox`, `wait`, `ui` or `gateway` run.
 - `agx thread` shows `last seen <time>` for the contact once a receipt from them has arrived, and `--json` adds `lastSeenAt`. The time is kept in a new `last-seen.json` in the profile; the history files are unchanged.
 - A profile setting `readReceipts`, off by default: `agx config set readReceipts on|off`. `agx config show` lists it when it is on (`--json` always has the field). When it is on, `agx inbox`, `agx wait`, `agx serve`, `agx ui` and `agx gateway` send the sender a `delivered` receipt for each newly stored plain message from an allowed sender.
 - `@nostr-agx/n8n-nodes-agx`: added the optional **Validate Against Skill Schema** (`validate`, off by default) option under `Task → Request → Options` to preflight payloads against the peer's advertised `inputSchema` before sending, surfacing `AgxInvalidInputError` as a `NodeOperationError` without publishing.

@@ -9,6 +9,7 @@ import {
 	INBOX_SCHEMA,
 	type InboxReport,
 	renderInboxLines,
+	sendOwedReadReceipts,
 	storeSummary,
 	summarize,
 	summaryLine,
@@ -179,6 +180,7 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 					store.absorbSpool();
 					refreshAllowed();
 					try {
+						await sendOwedReadReceipts({ profileName, store, transport, allowed });
 						const outcome = await pumpWithin(client, remaining, control.signal);
 						if (outcome.interrupted) {
 							interrupted = true;
@@ -237,6 +239,7 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 					}
 				}
 			} else {
+				await sendOwedReadReceipts({ profileName, store, transport, allowed });
 				const outcome = await pumpWithin(client, waitSec * 1000);
 				if (outcome.result?.complete) {
 					cursor = outcome.result.cursor;

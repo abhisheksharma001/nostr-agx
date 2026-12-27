@@ -266,10 +266,7 @@ describe("queued read receipts, the edges", () => {
 		expect(await bobSees()).toEqual(["read"]);
 	});
 
-	it("marking read in the UI queues it too", async () => {
-		await setting("on");
-		const thread = await arrive();
-		const spy = spyPublish();
+	function markInUi(thread: string): void {
 		const store = new MessageStore(profileDir("alice"), undefined, { claimSpool: true });
 		createAgxStore({
 			dir: profileDir("alice"),
@@ -279,8 +276,38 @@ describe("queued read receipts, the edges", () => {
 			changeAllow: () => undefined,
 			readReceipts: () => effectiveProfile("alice").readReceipts,
 		}).markThreadRead(thread);
+	}
+
+	it("marking read in the UI queues it too", async () => {
+		await setting("on");
+		const thread = await arrive();
+		const spy = spyPublish();
+		markInUi(thread);
 		expect(spy).not.toHaveBeenCalled();
 		await runs["agx inbox"]!(spy);
 		expect(reads(spy)).toHaveLength(1);
+	});
+
+	it("off when marked in the UI, on later: nothing is sent", async () => {
+		const thread = await arrive();
+		markInUi(thread);
+		await setting("on");
+		const spy = spyPublish();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
+	});
+
+	it("off when marked while the store is held, on later: nothing is sent", async () => {
+		const thread = await arrive();
+		const release = acquireLock("alice");
+		try {
+			await markRead(thread);
+		} finally {
+			release();
+		}
+		await setting("on");
+		const spy = spyPublish();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
 	});
 });

@@ -93,6 +93,7 @@ export async function uiCommand(options: UiOptions): Promise<void> {
 				store: messages,
 				allowed,
 				loadAllow,
+				readReceipts: () => getProfile(profileName).readReceipts,
 				changeAllow: (hex, on) => changeAllowOnDisk(profileName, hex, on),
 				sync: async () => {
 					pull ??= await createAgxSync({
