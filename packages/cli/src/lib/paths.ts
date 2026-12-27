@@ -30,6 +30,8 @@ import { configError } from "./errors.js";
  *     config.json                         profiles: API base, org, relays, allowlist
  *                                         (never a key since 0.4; a 0.3 key is
  *                                         migrated out on the next write)
+ *     config.json.lock                    held for the milliseconds one write of
+ *                                         config.json takes (see config-lock.ts)
  *     credentials.json                    API keys, one per profile, each bound
  *                                         to the one origin it may be sent to
  *     profiles/<name>/identity.json       the secret key
@@ -196,6 +198,11 @@ export interface PrivateWriteOptions {
 	 * to avoid renaming over a newer file after its lock was taken from it.
 	 */
 	beforeRename?: () => boolean;
+	/**
+	 * Called after the temp file is written and flushed, right before it is put in place (renamed, or
+	 * linked when `exclusive`). If it throws, nothing is published and the temp file is removed.
+	 */
+	beforePublish?: () => void;
 }
 
 /** An exclusive write found the file already there. Holds the path, never the content. */
@@ -233,7 +240,7 @@ const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
 export function writePrivateText(
 	path: string,
 	text: string,
-	{ sync = true, exclusive = false, onlyIfAbsent = false, beforeRename }: PrivateWriteOptions = {},
+	{ sync = true, exclusive = false, onlyIfAbsent = false, beforeRename, beforePublish }: PrivateWriteOptions = {},
 ): boolean {
 	ensureDir(dirname(path));
 	const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
@@ -253,6 +260,7 @@ export function writePrivateText(
 			rmSync(tmp, { force: true });
 			return false;
 		}
+		beforePublish?.();
 		if (exclusive || onlyIfAbsent) {
 			// link() creates `path` complete, with the temp file's content and mode, or
 			// fails with EEXIST when something is already there. rename() would replace it.
