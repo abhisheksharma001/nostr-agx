@@ -112,6 +112,8 @@ describe("the places the CLI writes to the terminal", () => {
 		expect(writers?.length).toBeGreaterThan(0);
 		expect(elsewhere).toEqual({
 			"commands/identity.ts": ["console.log("],
+			// Not a write: the word in the sentence "assigns one in the Ellaworx console".
+			"commands/tailscale.ts": ["console"],
 			"lib/device-flow.ts": ["writeSync("],
 			"lib/lock.ts": ["process.stderr.write"],
 		});

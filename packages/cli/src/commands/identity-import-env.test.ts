@@ -197,12 +197,12 @@ describe("identity import --from-env: the same checks as --stdin, with the same 
 	];
 
 	it.each(VALUES)("%s: exit code, standard output and standard error are those of --stdin", async (_name, value) => {
-		saveIdentity("default", mine);
+		saveIdentity("default", mine, { replace: true });
 		restoreStdin = setStdinForTests(`${value}\n`);
 		const viaStdin = await agx("identity", "import", "--stdin", "--force");
 		restoreStdin();
 		restoreStdin = undefined;
-		saveIdentity("default", mine);
+		saveIdentity("default", mine, { replace: true });
 		process.env[VAR] = `${value}\n`;
 		const viaEnv = await agx("identity", "import", "--from-env", VAR, "--force");
 		expect(viaEnv).toEqual(viaStdin);
@@ -211,7 +211,7 @@ describe("identity import --from-env: the same checks as --stdin, with the same 
 	it.each(VALUES)("%s: also in --json mode and with AGX_DEBUG=1", async (_name, value) => {
 		process.env[VAR] = value;
 		for (const [flags, debug] of [[["--json"], false], [[], true]] as const) {
-			saveIdentity("default", mine);
+			saveIdentity("default", mine, { replace: true });
 			if (debug) {
 				process.env.AGX_DEBUG = "1";
 			}
@@ -229,7 +229,7 @@ describe("identity import --from-env: the same checks as --stdin, with the same 
 	});
 
 	it("leaves the identity that was there as it was when the key is refused", async () => {
-		saveIdentity("default", mine);
+		saveIdentity("default", mine, { replace: true });
 		for (const [, value] of VALUES.slice(3)) {
 			process.env[VAR] = value;
 			await agx("identity", "import", "--from-env", VAR, "--force");
@@ -310,7 +310,7 @@ describe("identity import --from-env: one source for the key", () => {
 
 describe("identity import --from-env: the profile already has an identity", () => {
 	beforeEach(() => {
-		saveIdentity("default", mine);
+		saveIdentity("default", mine, { replace: true });
 	});
 
 	it("refuses first, whatever the variable holds, with the words --stdin uses, and does not read it", async () => {

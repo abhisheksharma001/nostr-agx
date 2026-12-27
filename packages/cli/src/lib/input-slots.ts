@@ -10,6 +10,9 @@
  * A test walks the real program and fails when a slot is missing here or has no counterpart.
  */
 
+import { refuseSecretKeyAsProfileName } from "./config.js";
+import { refuseSecretKey, refuseSecretListingId, refuseSecretPeerId, refuseSecretSearchText } from "./peer.js";
+
 /**
  * - `secret`: a secret key (or a password or token) is expected here. Not checked.
  * - `publicKey`: an npub or 64 hex digits that name a peer. The profile's own secret key
@@ -34,6 +37,10 @@ export interface SlotRule {
 	profileName?: boolean;
 	/** The value is the name of an environment variable (letters, digits and "_", not starting with a digit). */
 	envName?: boolean;
+	/** The refusal the command itself already has for this slot. It is used first, so the words and the exit code stay the command's own; it does nothing for a value it would not refuse. */
+	existing?: (value: string) => void;
+	/** An environment variable that `--profile` replaces: a key shape in it is not refused when the flag is typed, as the value is never used. */
+	keyIgnoredWithProfileFlag?: boolean;
 }
 
 /** `others` holds the other values of the same command by slot name, for a slot whose kind depends on them. */
@@ -68,6 +75,17 @@ const MESSAGE: SlotRule = { kind: "freeText", policy: "allow" };
 /** `config set <key> [value]`: the value is a secret for `apiKey` and text for every other key. */
 const CONFIG_VALUE = (others: Record<string, unknown>): SlotKind => (others["<key>"] === "apiKey" ? "secret" : "freeText");
 
+/** A peer slot, with the label the command uses when it refuses a secret key there. */
+const peer = (label: string): SlotRule => ({ kind: "publicKey", existing: (value) => refuseSecretKey(value, label) });
+
+const profileName = (source: "flag" | "env" | "argument"): SlotRule => ({
+	kind: "identifier",
+	profileName: true,
+	existing: (value) => refuseSecretKeyAsProfileName(value, source),
+});
+
+const LISTING_ID: SlotRule = { kind: "identifier", existing: refuseSecretListingId };
+
 const REGISTER: Record<string, SlotSpec> = {
 	"--slug": "identifier",
 	"--display-name": "freeText",
@@ -88,29 +106,38 @@ const ORG: Record<string, SlotSpec> = { "--org": "identifier" };
 
 const PEER_DECISION: Record<string, SlotSpec> = {
 	"--team": "identifier",
-	"--peer": "identifier",
+	"--peer": { kind: "identifier", existing: refuseSecretPeerId },
 	"--reason": "freeText",
 	"--org": "identifier",
 };
 
-const HELD: Record<string, SlotSpec> = { "<npub>": "publicKey" };
+/** A profile named as an option: it is read from its own folder, so it follows the profile-name rule. */
+const PROFILE: SlotRule = { kind: "identifier", profileName: true };
+
+/** A room key on its way in (64 hex digits or base64): a key is expected here. */
+const ROOM_KEY: SlotKind = "secret";
+
+/** The relay a room command talks to, and the CA file it trusts for it. */
+const ROOM_RELAY: Record<string, SlotSpec> = { "--relay": LOCATION, "--ca": LOCATION };
+
+const HELD: Record<string, SlotSpec> = { "<npub>": peer("sender") };
 
 export const SLOTS: SlotTable = {
-	"(program)": { "--profile": { kind: "identifier", profileName: true } },
+	"(program)": { "--profile": profileName("flag") },
 	login: { "--api-base-url": LOCATION, "--org": "identifier", "--org-name": "freeText", "--org-slug": "identifier" },
 	"org create": { "<name>": "freeText", "--slug": "identifier", "--api-base-url": LOCATION },
 	"config set": { "<key>": "identifier", "[value]": CONFIG_VALUE, "--stdin": CONFIG_VALUE },
-	"config use": { "<profile>": { kind: "identifier", profileName: true } },
+	"config use": { "<profile>": profileName("argument") },
 	"identity import": { "[secret]": "secret", "--stdin": "secret", "--from-env": { kind: "identifier", envName: true } },
 	"identity sign": { "<nonce>": "freeText" },
-	"identity allow": { "[peers...]": "publicKey" },
-	"identity deny": { "<peers...>": "publicKey" },
+	"identity allow": { "[peers...]": peer("peer") },
+	"identity deny": { "<peers...>": peer("peer") },
 	"identity register": REGISTER,
 	register: REGISTER,
 	"listing create": {
 		"--slug": "identifier",
 		"--team": "identifier",
-		"--pubkey": "publicKey",
+		"--pubkey": peer("pubkey"),
 		"--display-name": "freeText",
 		"--capability": "identifier",
 		"--summary": "freeText",
@@ -125,18 +152,18 @@ export const SLOTS: SlotTable = {
 		"--org": "identifier",
 	},
 	"listing list": { "--org": "identifier", "--limit": "identifier" },
-	"listing get": { "[listingId]": "identifier", ...ORG },
-	"listing publish": { "[listingId]": "identifier", ...ORG, "--visibility": "identifier", "--timeout": "identifier" },
-	"listing set-visibility": { "<level>": "identifier", "[listingId]": "identifier", ...ORG },
-	"listing delist": { "[listingId]": "identifier", ...ORG },
-	"listing delete": { "[listingId]": "identifier", ...ORG },
-	"listing set-policy": { "[listingId]": "identifier", ...ORG, "--capability": "identifier", "--daily-cap": "identifier" },
+	"listing get": { "[listingId]": LISTING_ID, ...ORG },
+	"listing publish": { "[listingId]": LISTING_ID, ...ORG, "--visibility": "identifier", "--timeout": "identifier" },
+	"listing set-visibility": { "<level>": "identifier", "[listingId]": LISTING_ID, ...ORG },
+	"listing delist": { "[listingId]": LISTING_ID, ...ORG },
+	"listing delete": { "[listingId]": LISTING_ID, ...ORG },
+	"listing set-policy": { "[listingId]": LISTING_ID, ...ORG, "--capability": "identifier", "--daily-cap": "identifier" },
 	"domain add": { "<domain>": "identifier", "--handle": "identifier", ...ORG },
 	"domain list": ORG,
 	"domain verify": { "<domainId>": "identifier", "--timeout": "identifier", ...ORG },
 	"domain remove": { "<domainId>": "identifier", ...ORG },
 	search: {
-		"[query]": "freeText",
+		"[query]": { kind: "freeText", existing: refuseSecretSearchText },
 		...ORG,
 		"--capability": "identifier",
 		"--category": "identifier",
@@ -144,18 +171,25 @@ export const SLOTS: SlotTable = {
 		"--offset": "identifier",
 	},
 	"peers list": { "--team": "identifier", ...ORG },
-	"peers allowlist": { "--team": "identifier", "--npub": "publicKey", "--name": "freeText", ...ORG },
+	"peers allowlist": { "--team": "identifier", "--npub": peer("peer"), "--name": "freeText", ...ORG },
 	"peers accept": PEER_DECISION,
 	"peers refuse": PEER_DECISION,
 	"peers ignore": PEER_DECISION,
 	"peers block": PEER_DECISION,
 	serve: {
-		"--allow": "publicKey",
+		"--allow": peer("--allow value"),
 		"--capability": "identifier",
 		"--handler": LOCATION,
 		"--poll-interval": "identifier",
 		"--max-auto-depth": "identifier",
 		"--reply-text": MESSAGE,
+		"--room": "identifier",
+		"--room-relay": LOCATION,
+		"--room-events": "identifier",
+		"--room-ca": LOCATION,
+		"--room-key": ROOM_KEY,
+		"--spawn-handler": LOCATION,
+		"--spawn-owner": PROFILE,
 	},
 	gateway: { "--host": "identifier", "--port": "identifier", "--poll-interval": "identifier" },
 	"gateway key new": { "--label": "freeText" },
@@ -166,7 +200,7 @@ export const SLOTS: SlotTable = {
 	"held ignore": HELD,
 	"held block": HELD,
 	thread: { "<contextId>": THREAD_ID },
-	send: { "<peer>": "publicKey", "<message>": MESSAGE, "--subject": MESSAGE, "--context-id": THREAD_ID },
+	send: { "<peer>": peer("recipient"), "<message>": MESSAGE, "--subject": MESSAGE, "--context-id": THREAD_ID },
 	ui: {
 		"--port": "identifier",
 		"--compose": LOCATION,
@@ -174,8 +208,25 @@ export const SLOTS: SlotTable = {
 		"--idle": "identifier",
 		"--dev-store": LOCATION,
 	},
-	request: { "<peer>": "publicKey", "<capability>": "identifier", "--payload": MESSAGE, "--timeout": "identifier" },
-	card: { "<peer>": "publicKey", "--relay": LOCATION },
+	request: { "<peer>": peer("recipient"), "<capability>": "identifier", "--payload": MESSAGE, "--timeout": "identifier", "--room": "identifier" },
+	card: { "<peer>": peer("agent identity"), "--relay": LOCATION, "--skill": "identifier" },
+	"room create": {
+		"<taskId>": "freeText",
+		"--topic": "freeText",
+		"--name": "freeText",
+		"--channel-type": "identifier",
+		"--ttl": "identifier",
+		"--participant": peer("participant"),
+		...ROOM_RELAY,
+	},
+	"room staff": { "<channelId>": "identifier", "<participants...>": peer("participant"), "--role": "identifier", ...ROOM_RELAY },
+	"room post": { "<channelId>": "identifier", "<message>": "freeText", "--status": "freeText", "--room-key": ROOM_KEY, ...ROOM_RELAY },
+	"room close": { "<channelId>": "identifier", ...ROOM_RELAY },
+	"room share": { "<channelId>": "identifier", "<recipients...>": peer("recipient"), "--key-stdin": "secret" },
+	"room rotate": { "<channelId>": "identifier", "[recipients...]": peer("recipient"), "--key-stdin": "secret" },
+	"room forget": { "<channelId>": "identifier" },
+	"room receive": { "--wait": "identifier" },
+	"room attest": { "--owner": PROFILE, "--conditions": "freeText" },
 	relay: { "--port": "identifier", "--tls-port": "identifier" },
 	"tailscale enable": {
 		"--auth-key": "secret",
@@ -191,6 +242,8 @@ export const SLOTS: SlotTable = {
 		"--tag": "identifier",
 		"--hostname": "identifier",
 		"--state-dir": LOCATION,
+		"--control-url": LOCATION,
+		"--tailnet": "identifier",
 	},
 	"tailscale up": { "--auth-key": "secret", "--auth-key-stdin": "secret", "--hostname": "identifier", "--state-dir": LOCATION },
 };
@@ -205,7 +258,7 @@ export const SLOTS: SlotTable = {
  */
 export const ENV_SLOTS: Record<string, SlotSpec> = {
 	AGX_HOME: LOCATION,
-	AGX_PROFILE: { kind: "identifier", profileName: true },
+	AGX_PROFILE: { ...profileName("env"), keyIgnoredWithProfileFlag: true },
 	AGX_API_URL: LOCATION,
 	AGX_API_KEY: "secret",
 	AGX_ORG: "identifier",
@@ -230,4 +283,11 @@ export const ENV_SLOTS: Record<string, SlotSpec> = {
 	AGX_NO_BROWSER: "identifier",
 	AGX_UI_DEV_STORE: "identifier",
 	AGX_ELLADEX_URL: LOCATION,
+	AGX_ROOM_RELAY: LOCATION,
+	AGX_ROOM_RELAY_CA: LOCATION,
+	AGX_ROOM_EVENTS: "identifier",
+	AGX_ROOM_KEY: ROOM_KEY,
+	AGX_SPAWN_EPHEMERAL: "identifier",
+	AGX_SPAWN_LIFELINE: "identifier",
+	AGX_TAILSCALE_CONTROL_URL: LOCATION,
 };

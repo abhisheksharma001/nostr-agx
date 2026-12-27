@@ -114,10 +114,20 @@ interface Row {
 	args: string[];
 	env?: Record<string, string>;
 	message: string;
-	remediation?: string;
+	/** `null`: the command's own refusal has no fix line. */
+	remediation?: string | null;
 	/** Strings that must not show anywhere in what the command printed. */
 	secrets?: string[];
 }
+
+// Where a command already refused a key itself, its words and fix line are the ones printed.
+const PROFILE_TEXT = (given: string): string => `The profile name given ${given} is a secret key (nsec1…), so it is not used and not shown here.`;
+const PROFILE_FLAG = { message: PROFILE_TEXT("with -p/--profile"), remediation: "Use a short name, for example:  agx -p work identity new" };
+const PROFILE_ENV = { message: PROFILE_TEXT("in the AGX_PROFILE environment variable"), remediation: "Unset it, or set a short name:  unset AGX_PROFILE  (or  export AGX_PROFILE=work)" };
+const PROFILE_USE = { message: PROFILE_TEXT("to `agx config use`"), remediation: "Use a short name, for example:  agx config use work" };
+const PEER = (label: string) => ({ message: `The ${label} you gave is a secret key (nsec1…), not a public one, so it is not shown here. Expected an npub1… or a 64-character hex pubkey.`, remediation: null });
+const SEARCH = { message: "The search text you gave is a secret key (nsec1…), so it is not sent and not shown here.", remediation: "Search for a name, a handle or a capability instead, for example:  agx search payables" };
+const LISTING = { message: "The listing id you gave is a secret key (nsec1…), so it is not sent, not stored and not shown here.", remediation: "Find the id with:  agx listing list" };
 
 function refusedRows(): Row[] {
 	const keyed = (name: string, args: string[], slot: string, extra: Partial<Row> = {}): Row => ({
@@ -130,10 +140,10 @@ function refusedRows(): Row[] {
 	});
 	return [
 		// profile names
-		keyed("--profile", ["--profile", NSEC, "identity", "new"], "The value of `--profile`"),
-		keyed("-p", ["-p", NSEC, "config", "list"], "The value of `--profile`"),
-		keyed("config use", ["config", "use", NSEC], argument("<profile>", "config use")),
-		keyed("AGX_PROFILE", ["config", "list"], variable("AGX_PROFILE"), { env: { AGX_PROFILE: NSEC } }),
+		keyed("--profile", ["--profile", NSEC, "identity", "new"], "The value of `--profile`", PROFILE_FLAG),
+		keyed("-p", ["-p", NSEC, "config", "list"], "The value of `--profile`", PROFILE_FLAG),
+		keyed("config use", ["config", "use", NSEC], argument("<profile>", "config use"), PROFILE_USE),
+		keyed("AGX_PROFILE", ["config", "list"], variable("AGX_PROFILE"), { env: { AGX_PROFILE: NSEC }, ...PROFILE_ENV }),
 		// paths and names that reach the Tailscale launcher
 		keyed("tailscale up --state-dir", ["tailscale", "up", "--state-dir", `/${NSEC}/x`, "--auth-key", "tskey-auth-not-real"], option("--state-dir", "tailscale up")),
 		keyed("tailscale up --hostname", ["tailscale", "up", "--hostname", NSEC, "--auth-key", "tskey-auth-not-real"], option("--hostname", "tailscale up")),
@@ -146,7 +156,7 @@ function refusedRows(): Row[] {
 		keyed("AGX_ORG", ["config", "list"], variable("AGX_ORG"), { env: { AGX_ORG: NSEC } }),
 		keyed("AGX_API_URL", ["config", "list"], variable("AGX_API_URL"), { env: { AGX_API_URL: `http://127.0.0.1:9/${NSEC}` } }),
 		// free text that is sent to the index or stored
-		keyed("search", ["search", NSEC], argument("[query]", "search")),
+		keyed("search", ["search", NSEC], argument("[query]", "search"), SEARCH),
 		keyed("config set org", ["config", "set", "org", NSEC], argument("[value]", "config set")),
 		keyed("config set relays", ["config", "set", "relays", `ws://127.0.0.1:9/${NSEC}`], argument("[value]", "config set")),
 		keyed("register --display-name", ["register", ...PEER_ARGS, "--display-name", NSEC], option("--display-name", "register")),
@@ -161,7 +171,7 @@ function refusedRows(): Row[] {
 		keyed("serve --capability", ["serve", "--capability", NSEC, "--once"], option("--capability", "serve")),
 		keyed("serve --handler", ["serve", "--handler", `/tmp/${NSEC}.js`, "--once"], option("--handler", "serve")),
 		keyed("gateway key revoke", ["gateway", "key", "revoke", NSEC], argument("<id>", "gateway key revoke")),
-		keyed("listing get", ["listing", "get", NSEC], argument("[listingId]", "listing get")),
+		keyed("listing get", ["listing", "get", NSEC], argument("[listingId]", "listing get"), LISTING),
 		keyed("domain verify", ["domain", "verify", NSEC], argument("<domainId>", "domain verify")),
 		keyed("peers list --team", ["peers", "list", "--team", NSEC], option("--team", "peers list")),
 		keyed("thread", ["thread", NSEC], argument("<contextId>", "thread")),
@@ -186,30 +196,29 @@ function refusedRows(): Row[] {
 			message: NOT_AN_ENV_NAME(option("--from-env", "identity import")),
 			remediation: ENV_NAME_REMEDIATION,
 		})),
-		// a peer slot: refused before, with another message
-		keyed("identity allow", ["identity", "allow", NSEC], argument("[peers...]", "identity allow")),
-		keyed("identity deny", ["identity", "deny", NSEC], argument("<peers...>", "identity deny")),
-		keyed("held allow", ["held", "allow", NSEC], argument("<npub>", "held allow")),
-		keyed("send <peer>", ["send", NSEC, "hello"], argument("<peer>", "send")),
-		keyed("request <peer>", ["request", NSEC, "x.y"], argument("<peer>", "request")),
-		keyed("card <peer>", ["card", NSEC], argument("<peer>", "card")),
-		keyed("serve --allow", ["serve", "--allow", NSEC, "--once"], option("--allow", "serve")),
-		keyed("listing create --pubkey", ["listing", "create", ...PEER_ARGS, "--pubkey", NSEC], option("--pubkey", "listing create")),
-		keyed("peers allowlist --npub", ["peers", "allowlist", "--team", "t1", "--npub", NSEC], option("--npub", "peers allowlist")),
+		// a peer slot: the command's own message
+		keyed("identity allow", ["identity", "allow", NSEC], argument("[peers...]", "identity allow"), PEER("peer")),
+		keyed("identity deny", ["identity", "deny", NSEC], argument("<peers...>", "identity deny"), PEER("peer")),
+		keyed("held allow", ["held", "allow", NSEC], argument("<npub>", "held allow"), PEER("sender")),
+		keyed("send <peer>", ["send", NSEC, "hello"], argument("<peer>", "send"), PEER("recipient")),
+		keyed("request <peer>", ["request", NSEC, "x.y"], argument("<peer>", "request"), PEER("recipient")),
+		keyed("card <peer>", ["card", NSEC], argument("<peer>", "card"), PEER("agent identity")),
+		keyed("serve --allow", ["serve", "--allow", NSEC, "--once"], option("--allow", "serve"), PEER("--allow value")),
+		keyed("listing create --pubkey", ["listing", "create", ...PEER_ARGS, "--pubkey", NSEC], option("--pubkey", "listing create"), PEER("pubkey")),
+		keyed("peers allowlist --npub", ["peers", "allowlist", "--team", "t1", "--npub", NSEC], option("--npub", "peers allowlist"), PEER("peer")),
 		// the other forms of a key
-		keyed("in capitals", ["config", "use", NSEC.toUpperCase()], argument("<profile>", "config use")),
-		keyed("behind nostr:", ["search", `nostr:${NSEC}`], argument("[query]", "search")),
-		keyed("as %xx escapes", ["search", [...NSEC].map((ch) => `%${ch.charCodeAt(0).toString(16)}`).join("")], argument("[query]", "search")),
-		keyed("inside a sentence", ["search", `my key is ${NSEC} ok`], argument("[query]", "search")),
-		keyed("an ncryptsec1", ["search", NCRYPTSEC], argument("[query]", "search"), { secrets: [NCRYPTSEC] }),
-		keyed("two keys", ["search", `${NSEC} ${OTHER_NSEC}`], argument("[query]", "search"), { secrets: [NSEC, OTHER_NSEC] }),
-		keyed("--json", ["--json", "search", NSEC], argument("[query]", "search")),
+		keyed("in capitals", ["config", "use", NSEC.toUpperCase()], argument("<profile>", "config use"), PROFILE_USE),
+		keyed("behind nostr:", ["search", `nostr:${NSEC}`], argument("[query]", "search"), SEARCH),
+		keyed("as %xx escapes", ["search", [...NSEC].map((ch) => `%${ch.charCodeAt(0).toString(16)}`).join("")], argument("[query]", "search"), SEARCH),
+		keyed("inside a sentence", ["search", `my key is ${NSEC} ok`], argument("[query]", "search"), SEARCH),
+		keyed("an ncryptsec1", ["search", NCRYPTSEC], argument("[query]", "search"), { secrets: [NCRYPTSEC], ...SEARCH }),
+		keyed("two keys", ["search", `${NSEC} ${OTHER_NSEC}`], argument("[query]", "search"), { secrets: [NSEC, OTHER_NSEC], ...SEARCH }),
+		keyed("--json", ["--json", "search", NSEC], argument("[query]", "search"), SEARCH),
 		// 64 hex digits where only an identifier belongs
 		{ name: "--profile <hex>", args: ["--profile", STRANGER_HEX, "identity", "new"], message: HEX_RUN("The value of `--profile`"), remediation: KEY_REMEDIATION, secrets: [STRANGER_HEX] },
 		{ name: "config use <hex>", args: ["config", "use", STRANGER_HEX], message: HEX_RUN(argument("<profile>", "config use")), remediation: KEY_REMEDIATION, secrets: [STRANGER_HEX] },
 		{ name: "AGX_PROFILE <hex>", args: ["config", "list"], env: { AGX_PROFILE: STRANGER_HEX }, message: HEX_RUN(variable("AGX_PROFILE")), remediation: KEY_REMEDIATION, secrets: [STRANGER_HEX] },
-		// a --profile typed on the command line wins over AGX_PROFILE, which is then not used as a name, but a key in it is still refused
-		{ name: "AGX_PROFILE <nsec> with --profile typed", args: ["--profile", "work", "identity", "show"], env: { AGX_PROFILE: NSEC }, message: SECRET_KEY(variable("AGX_PROFILE")), remediation: KEY_REMEDIATION, secrets: [NSEC] },
+		// a --profile typed on the command line wins over AGX_PROFILE, which is then not used as a name: a long hex run in it is still refused (a key shape is let through, as before this change; see `commands/profile-secret.test.ts`)
 		{ name: "AGX_PROFILE <hex> with --profile typed", args: ["--profile", "work", "identity", "show"], env: { AGX_PROFILE: STRANGER_HEX }, message: HEX_RUN(variable("AGX_PROFILE")), remediation: KEY_REMEDIATION, secrets: [STRANGER_HEX] },
 		{ name: "AGX_PROFILE <own hex> with --profile typed", args: ["--profile", "work", "identity", "show"], env: { AGX_PROFILE: OWN_HEX }, message: HEX_RUN(variable("AGX_PROFILE")), remediation: KEY_REMEDIATION, secrets: [OWN_HEX] },
 		{ name: "domain list --org <hex>", args: ["domain", "list", "--org", STRANGER_HEX], message: HEX_RUN(option("--org", "domain list")), remediation: KEY_REMEDIATION, secrets: [STRANGER_HEX] },
@@ -264,7 +273,7 @@ describe("a secret key in a slot that is not a secret slot", () => {
 		const run = await agx(...row.args);
 		expect(run.code).toBe(2);
 		expect(run.stdout).toBe("");
-		expect(run.stderr).toBe(`\n✗ ${row.message}\n\n  ${row.remediation}\n\n`);
+		expect(run.stderr).toBe(row.remediation === null ? `\n✗ ${row.message}\n` : `\n✗ ${row.message}\n\n  ${row.remediation}\n\n`);
 		for (const secret of row.secrets ?? []) {
 			expect(leakedPart(run.stdout + run.stderr, secret, secret.startsWith("nsec1") || secret.startsWith("ncryptsec1") ? 5 : 0)).toBeNull();
 		}

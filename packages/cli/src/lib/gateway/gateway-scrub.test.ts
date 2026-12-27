@@ -252,13 +252,12 @@ describe("the real gateway", () => {
 		["an ncryptsec1…", NCRYPTSEC],
 		["an nsec1… written as %xx escapes", escapeAll(NSEC)],
 		["an nsec1… in a sentence", `my key is ${NSEC} and please keep it safe`],
-	])("a webhook's label that is %s is not repeated in the answer", async (_form, label) => {
+	])("a webhook's label that is %s is refused and not repeated in the answer", async (_form, label) => {
 		const res = await post("/v1/subscriptions", subscription({ label }));
-		expect(res.status).toBe(201);
-		const body = (await res.json()) as { id: string; label: string };
-		expect(body.label).toContain(MARK);
-		expect(leaksKey(JSON.stringify(body), NSEC, 5)).toBe(false);
-		expect(leaksKey(JSON.stringify(body), NCRYPTSEC, 10)).toBe(false);
+		expect(res.status).toBe(400);
+		const text = await res.text();
+		expect(leaksKey(text, NSEC, 5)).toBe(false);
+		expect(leaksKey(text, NCRYPTSEC, 10)).toBe(false);
 		const listed = await fetch(`${gateway.url}/v1/subscriptions`, { headers: { authorization: `Bearer ${bearer}` } });
 		expect(leaksKey(await listed.text(), NSEC, 5)).toBe(false);
 	});

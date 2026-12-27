@@ -16,6 +16,8 @@ import { effectiveProfile, getProfile, updateProfile } from "../lib/config.js";
 import { setCredential } from "../lib/credentials.js";
 import { saveIdentity } from "../lib/identity.js";
 import { redactSecrets, rememberSecret } from "../lib/secrets.js";
+import { profileDir } from "../lib/paths.js";
+import { RoomStore } from "../lib/store/room-store.js";
 import { startGateway } from "../lib/gateway/gateway.js";
 import { assertWebhookHost } from "../lib/gateway/subscriptions.js";
 import { createGatewayKey } from "../lib/gateway/keys.js";
@@ -48,6 +50,7 @@ import {
 	WINDOW,
 } from "./canary-kit.js";
 import { capture, sandbox } from "./helpers.js";
+import { type MockBuzzRelay, startMockBuzzRelay } from "./mock-buzz-relay.js";
 import { type MockIndexServer, startMockIndexServer } from "./mock-index-server.js";
 
 /**
@@ -119,15 +122,19 @@ interface CommandEntry {
 	/** The command starts a server and runs until Ctrl-C: the probe stops it the way Ctrl-C would. */
 	listens?: true;
 	/** The profile has to be in a state the command needs before it does anything. */
-	opted?: "tailscale";
+	opted?: "tailscale" | "room";
 	/** The same for `--profile`: why the command's use of the profile name is not seen (see `unproven` on a slot). */
 	profileUnproven?: string;
 }
 
 /** In `base` and `with`: the public key of the peer that every probe knows. */
 const PEER = "<peer>";
+/** A room key that is accepted, so the probes that are not about it get past it. */
+const ROOM_KEY = "22".repeat(32);
 
 // Why a slot's clean result is not backed by proof that the command used it (`unproven`).
+const SEALS_ONLY = "the key only seals what is sent, and ids differ between runs, so two runs cannot be compared";
+const NO_SPAWN = "used only when a sub-agent is spawned, and the probe asks for none";
 const NO_MESSAGE = "it matters when a message arrives, and the probe sends none";
 const NO_PROFILE_READ = "the command does not read a profile name";
 const SAME_ANSWER = "the command uses the profile name, but a profile that does not exist and the default one (empty here) give the same answer";
@@ -264,9 +271,17 @@ const SLOT_TABLE: Record<string, CommandEntry> = {
 			"--capability": "id",
 			"--handler": "path",
 			"--poll-interval": { kind: "number", unproven: "`--once` stops after one pass, so the pause between passes never comes" },
-			"--max-auto-depth": { kind: "number", unproven: NO_MESSAGE },
+			"--max-auto-depth": "number",
 			"--reply-text": { kind: "text", unproven: NO_MESSAGE },
+			"--room": "id",
+			"--room-relay": { kind: "relay", with: ["--room", "demo-1"] },
+			"--room-events": { kind: "choice", fill: "log", with: ["--room", "demo-1"] },
+			"--room-ca": { kind: "path", with: ["--room", "demo-1"] },
+			"--room-key": { kind: "secret", fill: ROOM_KEY, with: ["--room", "demo-1"], unproven: SEALS_ONLY },
+			"--spawn-handler": { kind: "path", unproven: NO_SPAWN },
+			"--spawn-owner": { kind: "id", unproven: NO_SPAWN },
 		},
+		opted: "room",
 		base: ["--once"],
 	},
 	gateway: {
@@ -308,11 +323,13 @@ const SLOT_TABLE: Record<string, CommandEntry> = {
 			"<peer>": "pubkey",
 			"<capability>": "id",
 			"--payload": "json",
-			"--timeout": { kind: "number", fill: "300", waits: true, unproven: "the command waits for a reply that never comes, and the probe stops watching after 1.5 seconds" },
+			"--room": { kind: "choice", fill: "auto", unproven: "only `auto` does anything, and two runs with it make rooms with different ids, so they cannot be compared" },
+			"--timeout": { kind: "number", fill: "300", unproven: "with a number it accepts, the command waits for a reply that never comes, so two runs cannot be told apart" },
 		},
 		base: ["--timeout", "300"],
+		opted: "room",
 	},
-	card: { slots: { "<peer>": "pubkey", "--relay": "relay" }, profileUnproven: SAME_ANSWER },
+	card: { slots: { "<peer>": "pubkey", "--relay": "relay", "--skill": { kind: "id", unproven: "the peer has published no card, so the skill is never looked up" } }, profileUnproven: SAME_ANSWER },
 	relay: {
 		slots: {
 			"--port": { kind: "number", fill: "0" },
@@ -338,6 +355,8 @@ const SLOT_TABLE: Record<string, CommandEntry> = {
 			"--tag": "id",
 			"--hostname": "id",
 			"--state-dir": "path",
+			"--tailnet": { kind: "id", with: ["--ellaworx"], unproven: "`--ellaworx` needs a login token, which the probe does not have, so the command stops before it picks a tailnet" },
+			"--control-url": "url",
 		},
 		base: ["--no-up"],
 	},
@@ -353,6 +372,35 @@ const SLOT_TABLE: Record<string, CommandEntry> = {
 	"tailscale status": { slots: {} },
 	"tailscale disable": { slots: {} },
 	doctor: { slots: {} },
+	// The room commands run against the mock Buzz relay, with one room ("demo-1") on record (see `opted`).
+	room: { slots: {} },
+	"room create": {
+		slots: {
+			"<taskId>": "id",
+			"--topic": "text",
+			"--name": "text",
+			"--channel-type": "id",
+			"--participant": "pubkey",
+			"--ttl": "number",
+			"--relay": "relay",
+			"--ca": "path",
+		},
+		opted: "room",
+	},
+	"room staff": { slots: { "<channelId>": "id", "<participants...>": "pubkey", "--role": "id", "--relay": "relay", "--ca": "path" }, opted: "room" },
+	"room post": {
+		slots: { "<channelId>": "id", "<message>": "text", "--status": "id", "--relay": "relay", "--ca": "path", "--room-key": { kind: "secret", fill: ROOM_KEY, unproven: SEALS_ONLY } },
+		opted: "room",
+	},
+	"room close": { slots: { "<channelId>": "id", "--relay": "relay", "--ca": "path" }, opted: "room" },
+	"room list": { slots: {}, opted: "room" },
+	"room keygen": { slots: {}, profileUnproven: NO_PROFILE_READ },
+	"room share": { slots: { "<channelId>": "id", "<recipients...>": "pubkey", "--key-stdin": { kind: "secret", stdin: true, fill: ROOM_KEY } }, opted: "room" },
+	"room rotate": { slots: { "<channelId>": "id", "[recipients...]": "pubkey", "--key-stdin": { kind: "secret", stdin: true, fill: ROOM_KEY } }, opted: "room" },
+	"room forget": { slots: { "<channelId>": "id" }, opted: "room" },
+	"room keys": { slots: {}, opted: "room" },
+	"room receive": { slots: { "--wait": "number" }, opted: "room" },
+	"room attest": { slots: { "--owner": { kind: "id", fill: "owner" }, "--conditions": "text" }, base: ["--owner", "owner"], opted: "room" },
 };
 
 // ====================================================================== the world
@@ -364,6 +412,8 @@ interface World {
 	relay: RunningRelay;
 	relayUrl: string;
 	relayLog: string[];
+	/** A mock Buzz relay for the room commands (the throwaway relay has no NIP-42, so they would wait on it). */
+	buzz: MockBuzzRelay;
 	peerNpub: string;
 	attempts: ConnectAttempt[];
 }
@@ -660,6 +710,7 @@ async function runOnce(
 		restoreStdin = setStdinForTests(stdin);
 		const requestsBefore = world.index.requests.length;
 		const relayBefore = world.relayLog.length;
+	const roomBefore = world.buzz.storedEvents().length;
 		const attemptsBefore = world.attempts.length;
 		// A relative path a command is given lands in the throwaway home, not in the repository.
 		process.chdir(box.home);
@@ -682,6 +733,15 @@ async function runOnce(
 		world.relay.clear();
 		if (options.opted === "tailscale") {
 			updateProfile("default", { tailscale: { ...getProfile("default").tailscale, enabled: true } });
+		}
+		if (options.opted === "room") {
+			// The room relay is the mock Buzz relay; one room is on record, with a key for it.
+			updateProfile("default", { roomRelay: world.buzz.url, roomKeys: { "demo-1": "11".repeat(32) } });
+			const room = new RoomStore(profileDir("default"));
+			room.upsert({ channelId: "demo-1", name: "task:demo-1:general", taskId: "demo-1", topic: "general", requester: planted.identity.publicKey, participants: [], taskState: null, relay: world.buzz.url });
+			room.flush();
+			// A second profile, for the one command that needs an owner (`room attest`).
+			saveIdentity("owner", plant("nsec", "owner").identity);
 		}
 		options.afterSetup?.();
 		assertRelayPinned(args);
@@ -753,7 +813,7 @@ async function runOnce(
 			"json-stdout": json ? stdout : "",
 			"json-stderr": json ? stderr : "",
 			request: requests,
-			relay: world.relayLog.slice(relayBefore).join("\n"),
+			relay: [...world.relayLog.slice(relayBefore), ...world.buzz.storedEvents().slice(roomBefore).map((event) => `EVENT ${JSON.stringify(event)}`)].join("\n"),
 			"file-name": tree.names,
 			"file-content": tree.contents,
 			connect: attempts.map((a) => `${a.host}:${a.port}`).join("\n"),
@@ -1109,6 +1169,7 @@ async function settle(watch: HttpWatch, needles: readonly string[]): Promise<Tre
 async function sendProbe(watch: HttpWatch, probe: HttpProbe, value: Planted): Promise<{ channels: Set<Channel>; error: string | null }> {
 	const linesBefore = watch.lines.length;
 	const relayBefore = world.relayLog.length;
+	const roomBefore = world.buzz.storedEvents().length;
 	const attemptsBefore = world.attempts.length;
 	const request = probe.send(value.value, world.peerNpub);
 	let response = "";
@@ -1133,7 +1194,7 @@ async function sendProbe(watch: HttpWatch, probe: HttpProbe, value: Planted): Pr
 	const texts: Partial<Record<Channel, string>> = {
 		response,
 		log: watch.lines.slice(linesBefore).join("\n"),
-		relay: world.relayLog.slice(relayBefore).join("\n"),
+		relay: [...world.relayLog.slice(relayBefore), ...world.buzz.storedEvents().slice(roomBefore).map((event) => `EVENT ${JSON.stringify(event)}`)].join("\n"),
 		"file-name": changed.names,
 		// The profile's own key is in every request and in the files it makes: only a file that holds it more often than before is a leak of this request.
 		"file-content": countKey(after.contents, value.needles) > countKey(before.contents, value.needles) ? changed.contents : "",
@@ -1249,7 +1310,7 @@ function runPlan(plan: Plan, planted: Planted, json: boolean, valueOf: (home: st
 	return runOnce((home) => lineFor(plan, valueOf(home), home, json), planted, json, {
 		listens: SLOT_TABLE[plan.command]?.listens === true,
 		waits: plan.target.type === "slot" && plan.target.spec.waits === true,
-		keeps: plan.command === "config set" && plan.target.type === "slot" && plan.target.vary?.["<key>"] === "apiKey",
+		keeps: (plan.command === "config set" && plan.target.type === "slot" && plan.target.vary?.["<key>"] === "apiKey") || takesRoomKey(plan),
 		opted: SLOT_TABLE[plan.command]?.opted,
 	});
 }
@@ -1258,7 +1319,15 @@ function runPlan(plan: Plan, planted: Planted, json: boolean, valueOf: (home: st
 const MARKER = "canarymark0001";
 
 function reachMarker(plan: Plan): Planted {
-	return { ...plant("nsec", `${plan.command}|${plan.slot}|marker`), value: MARKER, needles: [MARKER] };
+	// A room key slot teaches the redactor what it is given, on purpose, and the redactor lasts the whole run:
+	// its marker is its own, so that no other slot's marker is one the redactor knows.
+	const marker = takesRoomKey(plan) ? `roomkeymark-${plan.command.replace(" ", "-")}` : MARKER;
+	return { ...plant("nsec", `${plan.command}|${plan.slot}|marker`), value: marker, needles: [marker] };
+}
+
+/** True for a slot that takes a room key: agx hands the value to the redactor, as it does an API key. */
+function takesRoomKey(plan: Plan): boolean {
+	return plan.target.type === "slot" && (plan.target.slot.name === "--room-key" || plan.target.slot.name === "--key-stdin");
 }
 
 /** What an ordinary, valid value of the plan's slot looks like. */
@@ -1502,12 +1571,14 @@ beforeAll(async () => {
 	// `register` asks for a challenge and proves the key before it creates the listing: let it get as far as that.
 	index.setRpc("agentIndex/createKeyChallenge", () => ({ output: { nonce: "n".repeat(32), expiresAt: "2099-01-01T00:00:00Z", pubkey: "x" } }));
 	index.setRpc("agentIndex/submitKeyProof", () => ({ output: { ok: true } }));
+	const buzz = await startKeepingConnections(() => startMockBuzzRelay());
 	world = {
 		index,
 		indexKey: index.addKey().key,
 		relay,
 		relayUrl: `ws://127.0.0.1:${relay.port}`,
 		relayLog,
+		buzz,
 		peerNpub: plant("nsec", "peer").identity.npub,
 		attempts: guard.attempts,
 	};
@@ -1518,6 +1589,7 @@ afterAll(async () => {
 	restoreTailscale?.();
 	restoreGuard?.();
 	await world?.relay.close();
+	await world?.buzz.close();
 	await world?.index.close();
 	removeMade();
 });
@@ -1552,12 +1624,12 @@ const OWN: readonly Form[] = ["hex", "HEX"];
 
 /** Why a line is listed. REASON_RULES, below, says where each reason may stand. */
 const WHY = {
-	pr61: "open PR #61 hides a run of 56 or more hex digits, in any case, in an unknown command or option",
-	tooMany: "the parser's 'too many arguments' quotes every extra word; open PR #61 leaves it on purpose except for `gateway`",
-	pr64_66: "open PRs #64 and #66 refuse a profile name that holds nsec1, in any case",
+	pr61: "PR #61 (merged) hides a run of 56 or more hex digits, in any case, in an unknown command or option",
+	tooMany: "the parser's 'too many arguments' quotes every extra word; PR #61 (merged) leaves it on purpose except for `gateway`",
+	pr64_66: "PRs #64 (merged) and #66 (open) refuse a profile name that holds nsec1, in any case",
 	profileName: "a hex or %xx-escaped profile name is a valid folder name; no rule yet says what a profile name may hold",
-	pr65: "open PR #65 refuses a value that holds nsec1, in any case",
-	pr75: "open PR #75 refuses and hides a value that holds a key, also %xx-escaped",
+	pr65: "PR #65 (merged) refuses a value that holds nsec1, in any case",
+	pr75: "PR #75 (merged) refuses and hides a value that holds a key, also %xx-escaped",
 	messageText: "open decision: should message text and subjects stop for a key (the UI asks first)?",
 	afterStop: "a task keeps its agent as typed in the task file; the profile's own key as hex is a valid public key",
 	sendDecision: "open decision: should `agx send` refuse a key in the message, subject or context id?",
@@ -1601,35 +1673,511 @@ const INTENDED: readonly KnownLeak[] = [
 
 /** What `main` still repeats, writes or sends. Each fix deletes its lines. */
 const KNOWN_LEAKS: readonly KnownLeak[] = [
+	{ command: "card", slot: "--relay", forms: ["nsec", "ncryptsec", "NSEC"], channels: ["connect"], reason: WHY.unchecked },
+	{ command: "card", slot: "--relay", forms: OWN, channels: ["connect", "json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "card", slot: "--relay", forms: ["escaped"], channels: ["connect"], reason: WHY.escaped },
+	{ command: "card", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "card", slot: "<peer>", forms: OWN, channels: ["json-stderr", "relay", "stderr"], reason: WHY.ownHex },
+	{ command: "config list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "config path", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "config set", slot: "--profile", forms: OWN, channels: ["file-content", "stdout"], reason: WHY.profileName },
 	{ command: "config set", slot: "--stdin (stdin) (key=apiBaseUrl)", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "config set", slot: "--stdin (stdin) (key=nip05)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
 	{ command: "config set", slot: "--stdin (stdin) (key=nip05)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "config set", slot: "--stdin (stdin) (key=nip05)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
-	{ command: "config set", slot: "--stdin (stdin) (key=nip05)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "--stdin (stdin) (key=org)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
 	{ command: "config set", slot: "--stdin (stdin) (key=org)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "config set", slot: "--stdin (stdin) (key=org)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
-	{ command: "config set", slot: "--stdin (stdin) (key=org)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "--stdin (stdin) (key=orgSlug)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
 	{ command: "config set", slot: "--stdin (stdin) (key=orgSlug)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "config set", slot: "--stdin (stdin) (key=orgSlug)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
-	{ command: "config set", slot: "--stdin (stdin) (key=orgSlug)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "--stdin (stdin) (key=relays)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
 	{ command: "config set", slot: "--stdin (stdin) (key=relays)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "config set", slot: "--stdin (stdin) (key=relays)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
-	{ command: "config set", slot: "--stdin (stdin) (key=relays)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "config set", slot: "<key>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "config set", slot: "[value] (key=apiBaseUrl)", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "config set", slot: "[value] (key=nip05)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "[value] (key=nip05)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "config set", slot: "[value] (key=nip05)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "config set", slot: "[value] (key=org)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "[value] (key=org)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "config set", slot: "[value] (key=org)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "config set", slot: "[value] (key=orgSlug)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "[value] (key=orgSlug)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "config set", slot: "[value] (key=orgSlug)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "config set", slot: "[value] (key=relays)", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "config set", slot: "[value] (key=relays)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "config set", slot: "[value] (key=relays)", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "config show", slot: "--profile", forms: OWN, channels: ["json-stdout", "stdout"], reason: WHY.profileName },
+	{ command: "config show", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "config use", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "config use", slot: "<profile>", forms: OWN, channels: ["file-content", "stdout"], reason: WHY.profileName },
+	{ command: "doctor", slot: "--profile", forms: OWN, channels: ["json-stdout", "stdout"], reason: WHY.profileName },
+	{ command: "doctor", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "domain add", slot: "--handle", forms: ["HEX"], channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "domain add", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain add", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "domain add", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain add", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "domain add", slot: "<domain>", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain add", slot: "<domain>", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "domain add", slot: "<domain>", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain add", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "domain list", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain list", slot: "--org", forms: OWN, channels: ["request", "stdout"], reason: WHY.ownHex },
+	{ command: "domain list", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain list", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "domain list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "domain remove", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain remove", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "domain remove", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain remove", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "domain remove", slot: "<domainId>", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain remove", slot: "<domainId>", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "domain remove", slot: "<domainId>", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain remove", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "domain verify", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain verify", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "domain verify", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain verify", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "domain verify", slot: "--timeout", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "domain verify", slot: "<domainId>", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "domain verify", slot: "<domainId>", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "domain verify", slot: "<domainId>", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "domain verify", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "gateway", slot: "--host", forms: SHAPED, channels: ["connect"], reason: WHY.unchecked },
+	{ command: "gateway", slot: "--host", forms: OWN, channels: ["connect"], reason: WHY.ownHex },
+	{ command: "gateway", slot: "--host", forms: ["escaped"], channels: ["connect"], reason: WHY.escaped },
+	{ command: "gateway", slot: "--port", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "gateway", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
 	{ command: "gateway (HTTP API)", slot: "<saved when the gateway stops>", forms: OWN, channels: ["file-content"], reason: WHY.afterStop },
 	{ command: "gateway (HTTP API)", slot: "GET /v1/agents/:peer", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
-	{ command: "gateway (HTTP API)", slot: "POST /v1/messages contextId", forms: ["nsec", "ncryptsec", "nostr", "NSEC"], channels: ["file-content"], reason: WHY.pr75 },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/messages contextId", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/messages peer", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/messages subject", forms: ALL, channels: ["file-content"], reason: WHY.messageText },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/messages text", forms: ALL, channels: ["file-content"], reason: WHY.messageText },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/subscriptions allowedPeers", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
-	{ command: "gateway (HTTP API)", slot: "POST /v1/subscriptions capabilities", forms: ["nsec", "ncryptsec", "nostr", "escaped", "sentence", "NSEC"], channels: ["file-content"], reason: WHY.pr75 },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/subscriptions capabilities", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
-	{ command: "gateway (HTTP API)", slot: "POST /v1/subscriptions label", forms: ["nsec", "ncryptsec", "nostr", "escaped", "sentence", "NSEC"], channels: ["file-content"], reason: WHY.pr75 },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/subscriptions label", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "gateway (HTTP API)", slot: "POST /v1/tasks peer", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
+	{ command: "gateway key list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "gateway key new", slot: "--label", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "gateway key new", slot: "--label", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.ownHex },
+	{ command: "gateway key new", slot: "--label", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "gateway key new", slot: "--profile", forms: OWN, channels: ["file-content", "file-name"], reason: WHY.profileName },
+	{ command: "gateway key new", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "gateway key revoke", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "gateway key revoke", slot: "<id>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "held allow", slot: "--profile", forms: OWN, channels: ["file-content", "file-name"], reason: WHY.profileName },
+	{ command: "held allow", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "held allow", slot: "<npub>", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.ownHex },
+	{ command: "held block", slot: "--profile", forms: OWN, channels: ["file-content", "file-name"], reason: WHY.profileName },
+	{ command: "held block", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "held block", slot: "<npub>", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.ownHex },
+	{ command: "held ignore", slot: "--profile", forms: OWN, channels: ["file-content", "file-name"], reason: WHY.profileName },
+	{ command: "held ignore", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "held ignore", slot: "<npub>", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.ownHex },
+	{ command: "held list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "identity allow", slot: "--profile", forms: OWN, channels: ["file-content"], reason: WHY.profileName },
+	{ command: "identity allow", slot: "[peers...]", forms: OWN, channels: ["file-content", "stdout"], reason: WHY.ownHex },
+	{ command: "identity deny", slot: "--profile", forms: OWN, channels: ["file-content"], reason: WHY.profileName },
+	{ command: "identity deny", slot: "<peers...>", forms: OWN, channels: ["stdout"], reason: WHY.ownHex },
+	{ command: "identity export", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "identity export", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "identity import", slot: "--profile", forms: OWN, channels: ["file-content", "file-name", "stdout"], reason: WHY.profileName },
+	{ command: "identity new", slot: "--profile", forms: OWN, channels: ["file-content", "file-name", "stdout"], reason: WHY.profileName },
+	{ command: "identity new", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "identity register", slot: "--capability", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--capability", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--capability", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--category", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--category", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--category", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--description", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--description", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--description", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--display-name", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--display-name", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--display-name", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--domain-id", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--domain-id", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--domain-id", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--handle", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--handle", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--handle", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "identity register", slot: "--runtime", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--runtime", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--runtime", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--slug", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--slug", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--slug", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--summary", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--summary", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--summary", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--tag", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--tag", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--tag", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--use-cases", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "identity register", slot: "--use-cases", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "--use-cases", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "identity register", slot: "--visibility", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "identity register", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "identity show", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "identity show", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "identity sign", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "identity sign", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "inbox", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "inbox", slot: "--wait", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "inbox", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing create", slot: "--capability", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--capability", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--capability", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--category", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--category", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--category", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--description", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--description", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--description", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--display-name", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--display-name", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--display-name", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--domain-id", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--domain-id", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--domain-id", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--handle", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--handle", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--handle", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing create", slot: "--pubkey", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--relay", forms: OWN, channels: ["stdout"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--runtime", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--runtime", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--runtime", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--slug", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--slug", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--slug", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--summary", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--summary", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--summary", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--tag", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--tag", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--tag", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing create", slot: "--team", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing create", slot: "--visibility", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "listing create", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing delete", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing delete", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing delete", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing delete", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing delete", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing delete", slot: "[listingId]", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "listing delist", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing delist", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing delist", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing delist", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing delist", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing delist", slot: "[listingId]", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "listing get", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing get", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing get", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing get", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing get", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing get", slot: "[listingId]", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "listing list", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing list", slot: "--org", forms: OWN, channels: ["request", "stdout"], reason: WHY.ownHex },
+	{ command: "listing list", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing list", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing publish", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing publish", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing publish", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing publish", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing publish", slot: "--timeout", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "listing publish", slot: "--visibility", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "listing publish", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing publish", slot: "[listingId]", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "listing set-policy", slot: "--capability", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing set-policy", slot: "--capability", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing set-policy", slot: "--capability", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing set-policy", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing set-policy", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing set-policy", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing set-policy", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing set-policy", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing set-policy", slot: "[listingId]", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "listing set-visibility", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "listing set-visibility", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "listing set-visibility", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "listing set-visibility", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "listing set-visibility", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "listing set-visibility", slot: "<level>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "listing set-visibility", slot: "[listingId]", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "login", slot: "--api-base-url", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "login", slot: "--org", forms: SHAPED, channels: ["file-content", "request"], reason: WHY.unchecked },
+	{ command: "login", slot: "--org", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "login", slot: "--org", forms: ["escaped"], channels: ["file-content", "request"], reason: WHY.escaped },
+	{ command: "login", slot: "--org-name", forms: SHAPED, channels: ["file-content", "request"], reason: WHY.unchecked },
+	{ command: "login", slot: "--org-name", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "login", slot: "--org-name", forms: ["escaped"], channels: ["file-content", "request"], reason: WHY.escaped },
+	{ command: "login", slot: "--org-slug", forms: SHAPED, channels: ["file-content", "request"], reason: WHY.unchecked },
+	{ command: "login", slot: "--org-slug", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "login", slot: "--org-slug", forms: ["escaped"], channels: ["file-content", "request"], reason: WHY.escaped },
+	{ command: "login", slot: "--profile", forms: OWN, channels: ["file-content", "file-name", "stdout"], reason: WHY.profileName },
+	{ command: "login", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "logout", slot: "--profile", forms: OWN, channels: ["json-stdout", "stdout"], reason: WHY.profileName },
+	{ command: "logout", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "org create", slot: "--api-base-url", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "org create", slot: "--profile", forms: OWN, channels: ["file-content", "file-name", "stdout"], reason: WHY.profileName },
+	{ command: "org create", slot: "--slug", forms: SHAPED, channels: ["file-content", "request"], reason: WHY.unchecked },
+	{ command: "org create", slot: "--slug", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "org create", slot: "--slug", forms: ["escaped"], channels: ["file-content", "request"], reason: WHY.escaped },
+	{ command: "org create", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "org create", slot: "<name>", forms: SHAPED, channels: ["file-content", "request"], reason: WHY.unchecked },
+	{ command: "org create", slot: "<name>", forms: OWN, channels: ["file-content", "request"], reason: WHY.ownHex },
+	{ command: "org create", slot: "<name>", forms: ["escaped"], channels: ["file-content", "request"], reason: WHY.escaped },
+	{ command: "org list", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "org list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "peers accept", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers accept", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers accept", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers accept", slot: "--peer", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers accept", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "peers accept", slot: "--reason", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers accept", slot: "--reason", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers accept", slot: "--reason", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers accept", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers accept", slot: "--team", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers accept", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers accept", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "peers allowlist", slot: "--name", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers allowlist", slot: "--name", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers allowlist", slot: "--name", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers allowlist", slot: "--npub", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers allowlist", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers allowlist", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers allowlist", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers allowlist", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "peers allowlist", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers allowlist", slot: "--team", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers allowlist", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers allowlist", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "peers block", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers block", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers block", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers block", slot: "--peer", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers block", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "peers block", slot: "--reason", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers block", slot: "--reason", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers block", slot: "--reason", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers block", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers block", slot: "--team", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers block", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers block", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "peers ignore", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers ignore", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers ignore", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers ignore", slot: "--peer", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers ignore", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "peers ignore", slot: "--reason", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers ignore", slot: "--reason", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers ignore", slot: "--reason", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers ignore", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers ignore", slot: "--team", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers ignore", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers ignore", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "peers list", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers list", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers list", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers list", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "peers list", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers list", slot: "--team", forms: OWN, channels: ["request", "stdout"], reason: WHY.ownHex },
+	{ command: "peers list", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "peers refuse", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers refuse", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers refuse", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers refuse", slot: "--peer", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers refuse", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "peers refuse", slot: "--reason", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers refuse", slot: "--reason", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers refuse", slot: "--reason", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers refuse", slot: "--team", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "peers refuse", slot: "--team", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "peers refuse", slot: "--team", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "peers refuse", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "register", slot: "--capability", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--capability", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--capability", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--category", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--category", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--category", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--description", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--description", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--description", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--display-name", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--display-name", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--display-name", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--domain-id", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--domain-id", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--domain-id", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--handle", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--handle", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--handle", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--org", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "register", slot: "--runtime", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--runtime", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--runtime", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--slug", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--slug", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--slug", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--summary", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--summary", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--summary", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--tag", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--tag", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--tag", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--use-cases", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "register", slot: "--use-cases", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "register", slot: "--use-cases", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "register", slot: "--visibility", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "register", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "relay", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
 	{ command: "request", slot: "--payload", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "request", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "request", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "request", slot: "<peer>", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
+	{ command: "room attest", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room attest", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room close", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room close", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room create", slot: "--channel-type", forms: SHAPED, channels: ["relay"], reason: WHY.unchecked },
+	{ command: "room create", slot: "--channel-type", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
+	{ command: "room create", slot: "--channel-type", forms: ["escaped"], channels: ["relay"], reason: WHY.escaped },
+	{ command: "room create", slot: "--name", forms: SHAPED, channels: ["file-content", "relay"], reason: WHY.unchecked },
+	{ command: "room create", slot: "--name", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "room create", slot: "--name", forms: ["escaped"], channels: ["file-content", "relay"], reason: WHY.escaped },
+	{ command: "room create", slot: "--participant", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "room create", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room create", slot: "--topic", forms: SHAPED, channels: ["file-content", "relay"], reason: WHY.unchecked },
+	{ command: "room create", slot: "--topic", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "room create", slot: "--topic", forms: ["escaped"], channels: ["file-content", "relay"], reason: WHY.escaped },
+	{ command: "room create", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room create", slot: "<taskId>", forms: SHAPED, channels: ["file-content", "relay"], reason: WHY.unchecked },
+	{ command: "room create", slot: "<taskId>", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "room create", slot: "<taskId>", forms: ["escaped"], channels: ["file-content", "relay"], reason: WHY.escaped },
+	{ command: "room forget", slot: "--profile", forms: OWN, channels: ["file-content"], reason: WHY.profileName },
+	{ command: "room forget", slot: "<channelId>", forms: OWN, channels: ["json-stdout", "stdout"], reason: WHY.ownHex },
+	{ command: "room forget", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room keygen", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room keys", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room list", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room post", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room post", slot: "--status", forms: SHAPED, channels: ["relay"], reason: WHY.unchecked },
+	{ command: "room post", slot: "--status", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
+	{ command: "room post", slot: "--status", forms: ["escaped"], channels: ["relay"], reason: WHY.escaped },
+	{ command: "room post", slot: "<channelId>", forms: SHAPED, channels: ["file-content", "relay"], reason: WHY.unchecked },
+	{ command: "room post", slot: "<channelId>", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "room post", slot: "<channelId>", forms: ["escaped"], channels: ["file-content", "relay"], reason: WHY.escaped },
+	{ command: "room post", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "room receive", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room receive", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	// B-149: the own key piped as a room key is stored, and `room rotate` and `room share` also send it, encrypted, to every
+	// member named. The canary sees only the stored copy: it cannot read an encrypted payload.
+	{ command: "room rotate", slot: "--key-stdin (stdin)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "room rotate", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room share", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room staff", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "room staff", slot: "--role", forms: SHAPED, channels: ["relay"], reason: WHY.unchecked },
+	{ command: "room staff", slot: "--role", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
+	{ command: "room staff", slot: "--role", forms: ["escaped"], channels: ["relay"], reason: WHY.escaped },
+	{ command: "room staff", slot: "<participants...>", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "search", slot: "--capability", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "search", slot: "--capability", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "search", slot: "--capability", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "search", slot: "--category", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "search", slot: "--category", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "search", slot: "--category", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "search", slot: "--org", forms: SHAPED, channels: ["request"], reason: WHY.unchecked },
+	{ command: "search", slot: "--org", forms: OWN, channels: ["request", "stdout"], reason: WHY.ownHex },
+	{ command: "search", slot: "--org", forms: ["escaped"], channels: ["request"], reason: WHY.escaped },
+	{ command: "search", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "search", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "search", slot: "[query]", forms: OWN, channels: ["request"], reason: WHY.ownHex },
+	{ command: "send", slot: "--context-id", forms: ALL, channels: ["file-content"], reason: WHY.sendDecision },
+	{ command: "send", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
 	{ command: "send", slot: "--subject", forms: ALL, channels: ["file-content"], reason: WHY.sendDecision },
 	{ command: "send", slot: "<message>", forms: ALL, channels: ["file-content"], reason: WHY.sendDecision },
+	{ command: "send", slot: "<peer>", forms: OWN, channels: ["file-content", "relay"], reason: WHY.ownHex },
+	{ command: "serve", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	// B-149: the `serve --room*` options repeat or send a key.
+	{ command: "serve", slot: "--room", forms: SHAPED, channels: ["relay"], reason: WHY.unchecked },
+	{ command: "serve", slot: "--room", forms: OWN, channels: ["relay"], reason: WHY.ownHex },
+	{ command: "serve", slot: "--room", forms: ["escaped"], channels: ["relay"], reason: WHY.escaped },
+	{ command: "serve", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "tailscale disable", slot: "--profile", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.profileName },
+	{ command: "tailscale disable", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	// B-149: `tailscale enable --control-url` is quoted back on stderr.
+	{ command: "tailscale enable", slot: "--control-url", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--hostname", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--hostname", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--hostname", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--oauth-api-base-url", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--oauth-api-base-url", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--oauth-api-base-url", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--oauth-client-id", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--oauth-client-id", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--oauth-client-id", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--oauth-scope", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--oauth-scope", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--oauth-scope", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--oauth-tailnet", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--oauth-tailnet", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--oauth-tailnet", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--oauth-token-auth", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--oauth-url", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--oauth-url", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--oauth-url", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--profile", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.profileName },
+	{ command: "tailscale enable", slot: "--state-dir", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--state-dir", forms: OWN, channels: ["file-content", "stdout"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--state-dir", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "--tag", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale enable", slot: "--tag", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale enable", slot: "--tag", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale enable", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "tailscale status", slot: "--profile", forms: OWN, channels: ["json-stdout", "stdout"], reason: WHY.profileName },
+	{ command: "tailscale status", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "tailscale up", slot: "--hostname", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale up", slot: "--hostname", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale up", slot: "--hostname", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale up", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "tailscale up", slot: "--state-dir", forms: SHAPED, channels: ["file-content"], reason: WHY.unchecked },
+	{ command: "tailscale up", slot: "--state-dir", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
+	{ command: "tailscale up", slot: "--state-dir", forms: ["escaped"], channels: ["file-content"], reason: WHY.escaped },
+	{ command: "tailscale up", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "thread", slot: "<contextId>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "thread", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "threads", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "ui", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "ui", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "wait", slot: "--profile", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
+	{ command: "wait", slot: "--timeout", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
+	{ command: "wait", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
+	{ command: "whoami", slot: "--profile", forms: OWN, channels: ["json-stderr", "json-stdout", "stderr"], reason: WHY.profileName },
+	{ command: "whoami", slot: "<extra argument>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
 ];
 
 function tupleOf(command: string, slot: string, form: string, channel: string): string {
@@ -2218,7 +2766,7 @@ describe("the secret-key canary", () => {
 			// Both of these use `lookup` of `node:dns/promises`: `subscriptions.ts` through a named import and `ssrf.ts` through a
 			// dynamic one, read when it is first needed. The guard's `syncBuiltinESMExports()` is what makes either see the guard.
 			expect(resolvers).toEqual(["cli/src/lib/gateway/subscriptions.ts", "nostr/src/ssrf.ts"]);
-			expect(children).toEqual(["cli/src/commands/ui.ts", "cli/src/lib/browser.ts", "cli/src/relay/cert.ts"]);
+			expect(children).toEqual(["cli/src/commands/ui.ts", "cli/src/lib/browser.ts", "cli/src/lib/spawn-provider.ts", "cli/src/relay/cert.ts"]);
 		});
 
 		it("gives every run a home of its own, and the tester's home is not in it", async () => {

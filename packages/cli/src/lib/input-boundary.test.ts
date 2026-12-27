@@ -46,6 +46,18 @@ const THREAD_ID_SLOTS: Array<[string, string]> = [
 const LOCATION_SLOTS: Array<[string, string]> = [
 	["card", "--relay"],
 	["listing create", "--relay"],
+	["room close", "--ca"],
+	["room close", "--relay"],
+	["room create", "--ca"],
+	["room create", "--relay"],
+	["room post", "--ca"],
+	["room post", "--relay"],
+	["room staff", "--ca"],
+	["room staff", "--relay"],
+	["serve", "--room-ca"],
+	["serve", "--room-relay"],
+	["serve", "--spawn-handler"],
+	["tailscale enable", "--control-url"],
 	["login", "--api-base-url"],
 	["org create", "--api-base-url"],
 	["serve", "--handler"],
@@ -122,6 +134,10 @@ describe("the slot table", () => {
 			"config set [value]",
 			"identity import --stdin",
 			"identity import [secret]",
+			"room post --room-key",
+			"room rotate --key-stdin",
+			"room share --key-stdin",
+			"serve --room-key",
 			"tailscale enable --auth-key",
 			"tailscale enable --auth-key-stdin",
 			"tailscale enable --oauth-client-secret",
@@ -143,7 +159,7 @@ describe("the slot table", () => {
 		expect(allowed.sort()).toEqual(["request --payload", "send --subject", "send <message>", "serve --reply-text"]);
 	});
 
-	it("lets a 64-digit run through only where a peer may choose the id (three thread-id slots) or the value is a path or a URL (twelve)", () => {
+	it("lets a 64-digit run through only where a peer may choose the id (three thread-id slots) or the value is a path or a URL (twenty-four)", () => {
 		const hexOk: string[] = [];
 		for (const [command, entry] of Object.entries(SLOTS)) {
 			for (const [slot, spec] of Object.entries(entry)) {
@@ -160,7 +176,7 @@ describe("the slot table", () => {
 		);
 	});
 
-	it("takes the three profile-name slots through the profile-name rule", () => {
+	it("takes the five profile-name slots through the profile-name rule", () => {
 		const names: string[] = [];
 		for (const [command, entry] of Object.entries(SLOTS)) {
 			for (const [slot, spec] of Object.entries(entry)) {
@@ -174,7 +190,7 @@ describe("the slot table", () => {
 				names.push(`env ${name}`);
 			}
 		}
-		expect(names.sort()).toEqual(["(program) --profile", "config use <profile>", "env AGX_PROFILE"]);
+		expect(names.sort()).toEqual(["(program) --profile", "config use <profile>", "env AGX_PROFILE", "room attest --owner", "serve --spawn-owner"]);
 	});
 
 	it("takes the one slot that names an environment variable (identity import --from-env) through the variable-name rule, as an identifier", () => {
@@ -214,7 +230,7 @@ describe("the environment table", () => {
 		};
 		walk(root);
 		// Names that start with AGX_ and are not environment variables: a constant, an OAuth client id, a scope.
-		const notEnvironment = new Set(["AGX_CLI_VERSION", "AGX_CLIENT_ID", "AGX_SCOPES", "AGX_SCOPE_STRING"]);
+		const notEnvironment = new Set(["AGX_CLI_VERSION", "AGX_CLIENT_ID", "AGX_SCOPES", "AGX_SCOPE_STRING", "AGX_CORE_SCOPES", "AGX_CORE_SCOPE_STRING", "AGX_SOFTWARE_URL"]);
 		const missing = [...found].filter((name) => !notEnvironment.has(name) && !(name in ENV_SLOTS)).sort();
 		expect(missing).toEqual([]);
 	});
@@ -224,7 +240,7 @@ describe("the environment table", () => {
 			.filter(([, spec]) => spec === "secret")
 			.map(([name]) => name)
 			.sort();
-		expect(secret).toEqual(["AGX_API_KEY", "AGX_GATEWAY_KEY", "AGX_TAILSCALE_AUTH_KEY", "AGX_TAILSCALE_OAUTH_CLIENT_SECRET", "TS_AUTHKEY"]);
+		expect(secret).toEqual(["AGX_API_KEY", "AGX_GATEWAY_KEY", "AGX_ROOM_KEY", "AGX_TAILSCALE_AUTH_KEY", "AGX_TAILSCALE_OAUTH_CLIENT_SECRET", "TS_AUTHKEY"]);
 	});
 });
 
@@ -392,7 +408,10 @@ describe("a path, a URL and an environment variable: a content hash is normal th
 			"AGX_ELLADEX_URL",
 			"AGX_HOME",
 			"AGX_RELAY",
+			"AGX_ROOM_RELAY",
+			"AGX_ROOM_RELAY_CA",
 			"AGX_TAILSCALE_BINARY",
+			"AGX_TAILSCALE_CONTROL_URL",
 			"AGX_TAILSCALE_OAUTH_API_BASE_URL",
 			"AGX_TAILSCALE_OAUTH_URL",
 			"AGX_TAILSCALE_STATE_DIR",
@@ -404,6 +423,9 @@ describe("a path, a URL and an environment variable: a content hash is normal th
 			"AGX_DEBUG",
 			"AGX_NO_BROWSER",
 			"AGX_ORG",
+			"AGX_ROOM_EVENTS",
+			"AGX_SPAWN_EPHEMERAL",
+			"AGX_SPAWN_LIFELINE",
 			"AGX_TAILSCALE",
 			"AGX_TAILSCALE_HOSTNAME",
 			"AGX_TAILSCALE_OAUTH_CLIENT_ID",
@@ -615,11 +637,14 @@ describe("the environment", () => {
 	});
 
 	it.each([
-		["a secret key", NSEC, KEY_TEXT("The environment variable AGX_PROFILE")],
 		["64 hex digits", STRANGER_HEX, HEX_TEXT("The environment variable AGX_PROFILE")],
 		["the own key as 64 hex digits", OWN_HEX, HEX_TEXT("The environment variable AGX_PROFILE")],
 	])("still refuses %s in AGX_PROFILE when --profile names the profile: a key does not sit in the environment", async (_name, value, message) => {
 		expect(await refusal(scratch(named, { AGX_PROFILE: value })(["--profile", "work", "go", "x"]))).toEqual({ message, exitCode: 2 });
+	});
+
+	it("lets a key shape in AGX_PROFILE through when --profile names the profile: the value is never used, sent or printed", async () => {
+		expect(await refusal(scratch(named, { AGX_PROFILE: NSEC })(["--profile", "work", "go", "x"]))).toBeNull();
 	});
 
 	it("still refuses AGX_PROFILE when no --profile is typed, and still refuses the flag itself", async () => {
