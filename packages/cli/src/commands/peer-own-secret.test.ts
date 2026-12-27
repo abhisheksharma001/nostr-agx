@@ -21,7 +21,8 @@ const mocks = vi.hoisted(() => ({
 	stop: vi.fn(async () => undefined),
 }));
 
-vi.mock("../lib/transport.js", () => ({
+vi.mock("../lib/transport.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../lib/transport.js")>()),
 	createTransport: mocks.createTransport,
 	makeLogger: () => undefined,
 }));
