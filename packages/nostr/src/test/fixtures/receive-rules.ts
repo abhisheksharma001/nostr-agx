@@ -9,6 +9,11 @@ import {
 	nip44,
 } from "nostr-tools";
 import {
+	__loadNodeSha256ForTests,
+	__mineWrapForTests,
+	AGX_POW_BITS,
+} from "../../giftwrap";
+import {
 	GIFT_WRAP_KIND,
 	MESSAGE_KIND,
 	RECEIPT_KIND,
@@ -54,6 +59,8 @@ interface Breaks {
 	wrapTo?: string;
 	expiration?: number;
 	wrapSig?: boolean;
+	/** Mine the wrap to this many bits and no more than the floor allows. */
+	underFloorBits?: number;
 }
 
 /** NIP-01 id, computed here so that even a badly shaped rumor has a correct one
@@ -93,6 +100,14 @@ function messageContent(): string {
 	);
 }
 
+/** Node's native SHA-256, as `wrapRumor` uses, so that mining stays quick. */
+const newHash = (await __loadNodeSha256ForTests()) ?? undefined;
+
+/** Whether a hex id starts with at least `bits` zero bits. */
+function meetsBits(id: string, bits: number): boolean {
+	return BigInt(`0x${id}`) >> BigInt(256 - bits) === 0n;
+}
+
 export function buildWrap(breaks: Breaks = {}): Event {
 	const unsigned = {
 		pubkey: SENDER,
@@ -124,23 +139,34 @@ export function buildWrap(breaks: Breaks = {}): Event {
 
 	const ephemeral = generateSecretKey();
 	const createdAt = breaks.wrapCreatedAt ?? NOW - 60;
-	const wrap = plain(
-		finalizeEvent(
-			{
-				kind: breaks.wrapKind ?? GIFT_WRAP_KIND,
-				created_at: createdAt,
-				tags: [
-					["p", breaks.wrapTo ?? ME],
-					["expiration", String(breaks.expiration ?? NOW + 3600)],
-				],
-				content: nip44.encrypt(
-					JSON.stringify(seal),
-					nip44.getConversationKey(ephemeral, ME),
-				),
-			},
-			ephemeral,
+	const template = {
+		kind: breaks.wrapKind ?? GIFT_WRAP_KIND,
+		created_at: createdAt,
+		tags: [
+			["p", breaks.wrapTo ?? ME],
+			["expiration", String(breaks.expiration ?? NOW + 3600)],
+		],
+		content: nip44.encrypt(
+			JSON.stringify(seal),
+			nip44.getConversationKey(ephemeral, ME),
 		),
-	);
+	};
+	// Every wrap carries the proof of work a real sender owes, so that only the
+	// named rule has a reason to refuse it.
+	const bits = breaks.underFloorBits ?? AGX_POW_BITS;
+	let wrap: Event;
+	do {
+		const { pubkey: _, ...mined } = __mineWrapForTests(
+			template,
+			getPublicKey(ephemeral),
+			bits,
+			newHash,
+		);
+		wrap = plain(finalizeEvent(mined, ephemeral));
+		// Mining to 11 bits lands on 12 or more half the time. Mining is
+		// deterministic, so change the template before trying again.
+		template.created_at -= 1;
+	} while (breaks.underFloorBits && meetsBits(wrap.id, AGX_POW_BITS));
 	return breaks.wrapSig ? badSignature(wrap) : wrap;
 }
 
@@ -289,6 +315,15 @@ export const VECTORS: Vector[] = [
 		direct: NO_EXPIRY,
 		poll: "discard",
 		listen: "discard",
+	},
+	{
+		name: "R-PoW: below floor is dropped",
+		build: () => buildWrap({ underFloorBits: AGX_POW_BITS - 1 }),
+		direct: {
+			na: "unwrapRumor does not count proof of work; the pool and transport do",
+		},
+		poll: { gap: "no receiver proof-of-work floor until S-N12-1 merges" },
+		listen: { gap: "no receiver proof-of-work floor until S-N12-1 merges" },
 	},
 	{
 		name: "S1 wrap is older than the poll cursor",
