@@ -67,6 +67,9 @@ export const LAST_SEEN_FILE = "last-seen.json";
  * keeps its format. */
 export const OWED_RECEIPTS_FILE = "owed-receipts.json";
 
+/** Ids of task-labelled messages, stored or held. They never get a `read` receipt. */
+export const TASK_MESSAGES_FILE = "task-messages.json";
+
 const owedSchema = z.object({
 	/** The message that was read. */
 	id: z.string(),
@@ -158,6 +161,14 @@ function readOwed(path: string): Map<string, OwedReadReceipt> {
 	}
 }
 
+function readIds(path: string): Set<string> {
+	try {
+		return new Set(z.array(z.string()).parse(JSON.parse(readFileSync(path, "utf8"))));
+	} catch {
+		return new Set();
+	}
+}
+
 function heldText(text: string): string {
 	return text.length > MAX_HELD_TEXT_CHARS ? `${text.slice(0, MAX_HELD_TEXT_CHARS)}\n[cut off]` : text;
 }
@@ -211,6 +222,9 @@ export class MessageStore {
 	private readonly owedPath: string;
 	private readonly owed: Map<string, OwedReadReceipt>;
 	private owedDirty = false;
+	private readonly taskPath: string;
+	private readonly taskIds: Set<string>;
+	private taskIdsDirty = false;
 	/** Lines a newer version wrote that this one keeps but does not read. */
 	private messagesUnknown: string[];
 	private heldUnknown: string[];
@@ -242,6 +256,8 @@ export class MessageStore {
 		this.lastSeen = readLastSeen(this.lastSeenPath);
 		this.owedPath = join(dir, OWED_RECEIPTS_FILE);
 		this.owed = readOwed(this.owedPath);
+		this.taskPath = join(dir, TASK_MESSAGES_FILE);
+		this.taskIds = readIds(this.taskPath);
 		this.maxMessages = options.maxMessages ?? Number.POSITIVE_INFINITY;
 		// Read in the opposite order to `flush()`, which writes the history, then the held list,
 		// then deletes the queued files. A reader that read the history first and the queue last
@@ -540,7 +556,7 @@ export class MessageStore {
 			if (hit && m.readAt === null) {
 				m.readAt = stamp;
 				changed += 1;
-				if (options.oweReceipt === true && m.direction === "in" && m.contextId !== null) {
+				if (options.oweReceipt === true && m.direction === "in" && m.contextId !== null && !this.taskIds.has(m.id)) {
 					this.oweReadReceipt({ id: m.id, peer: m.peer, contextId: m.contextId, readAt: stamp });
 				}
 			}
@@ -549,6 +565,11 @@ export class MessageStore {
 			this.messagesDirty = true;
 		}
 		return changed;
+	}
+
+	noteTaskMessage(id: string): void {
+		this.taskIds.add(id);
+		this.taskIdsDirty = true;
 	}
 
 	oweReadReceipt(owed: OwedReadReceipt): void {
@@ -678,6 +699,14 @@ export class MessageStore {
 
 	/** Write what changed. A quiet run writes nothing. */
 	flush(): void {
+		// Before the history, so a crash cannot leave a task message without its label.
+		if (this.taskIdsDirty) {
+			// Only ids still in the history or held, so the file grows no faster than they do.
+			const held = new Set(this.held.flatMap((sender) => sender.messages.map((m) => m.id)));
+			const kept = [...this.taskIds].filter((id) => this.ids.has(id) || held.has(id));
+			writePrivateText(this.taskPath, `${JSON.stringify(kept)}\n`);
+			this.taskIdsDirty = false;
+		}
 		if (this.messagesDirty) {
 			writeLines(this.messagesPath, this.messages, this.messagesUnknown);
 			this.messagesDirty = false;

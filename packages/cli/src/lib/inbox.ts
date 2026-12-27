@@ -214,6 +214,9 @@ export function createCollector(options: {
 		if (options.allowed.has(msg.from)) {
 			if (options.store.addInbound(input)) {
 				unacknowledged.add(msg);
+				if (msg.contentType === TASK_CONTENT_TYPE) {
+					options.store.noteTaskMessage(input.id);
+				}
 				const saved = options.store.listMessages().find((m) => m.id === msg.eventId);
 				if (saved) {
 					stored.push(saved);
@@ -224,6 +227,9 @@ export function createCollector(options: {
 		const result = options.store.hold(peer, input);
 		if (result === "kept" || result === "capped") {
 			heldNow.add(peer);
+		}
+		if (result === "kept" && msg.contentType === TASK_CONTENT_TYPE) {
+			options.store.noteTaskMessage(input.id);
 		}
 		return result;
 	}
