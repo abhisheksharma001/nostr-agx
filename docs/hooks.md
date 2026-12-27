@@ -1,6 +1,6 @@
 # `agx hook`: tell a coding agent that agx mail is waiting
 
-**Status: new. The output shapes below are checked by contract tests against each host's documentation as read on 2026-11-26 (see [Sources](#sources)). They were not run inside Claude Code, Cursor or Codex.**
+**Status: new. The output shapes below are checked by contract tests against each host's documentation as read on 2026-11-26 (see [Sources](#sources)). On 2026-12-27 they were also run in real hosts (see [Real-host runs](#real-host-runs)).**
 
 A coding agent that is busy with a turn does not see mail that arrives meanwhile. `agx serve` stores it, but nothing tells the model. Most coding agents run a command at the end of a turn, at the start of a session and when a prompt is sent. `agx hook` is the command to run there: it looks at the message store and, when there is mail the agent has not been told about, prints one short line in that host's own JSON shape. The agent reads the mail itself with `agx thread`.
 
@@ -146,6 +146,25 @@ Adds the entries shown above to that agent's own user-level file, and nothing el
 - **Codex** skips a hook it has not been told to trust: after installing, open `/hooks` in Codex and trust the new entries.
 
 What it does not do: it does not look at project-level files (`.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` in a project), it does not check that `agx` is on the `PATH` the host uses, and its lock only holds against another `agx link install`: a host or tool that rewrites the same file without taking it can still overwrite a change made in the same instant. A dry run says what a real run would do from the file as it is then; a file changed in between can make the real run differ. It was not run against Claude Code, Cursor or Codex themselves. Whether Cursor's command-line agent loads `~/.cursor/hooks.json` is not confirmed (see Sources).
+
+## Real-host runs
+
+Run on macOS on 2026-12-27, each host with a throwaway home folder, project-level hook files and a local stand-in for the model API, so what reached the model could be read.
+
+| Host | `stop` | `session-start` | `prompt` |
+| --- | --- | --- | --- |
+| Claude Code 2.1.358, `--host claude` | nudge reached the model, once | reached the model | reached the model, once |
+| Codex CLI 0.167.0, `--host codex` | nudge reached the model, once | reached the model | reached the model, once |
+| Grok 2.0.25 terminal app, `--host cursor` | nudge reached the model, once | ran, **text did not reach the model** | not supported |
+| Cursor desktop app | not run | not run | not supported |
+
+Cursor's products are now called Grok Build, and the Cursor hook page redirects to https://docs.grok.com/build/agents-window/hooks (read 2026-12-27). Its output fields for `stop`, `sessionStart` and `beforeSubmitPrompt` are the ones used here.
+
+Known limits of the Grok terminal app (the `grok` command, also installed as `cursor-agent`):
+
+- It runs `.cursor/hooks.json` entries only with `cursor_hook_entries = true` under `[features]` in its `config.toml`.
+- It also runs Claude Code's hook files. It honoured a Claude `Stop` block, but dropped the text of Claude `SessionStart` and `UserPromptSubmit` hooks. `agx hook` had already recorded those messages as announced to `claude`, so Claude Code on the same profile is not told about them by `stop` or `prompt` (its next `session-start` still lists them, and the mail stays unread in the store).
+- The same applies to `--host cursor session-start`: the messages are recorded as announced to `cursor` even though the model did not get them.
 
 ## Sources
 
