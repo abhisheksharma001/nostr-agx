@@ -31,7 +31,7 @@ export function threadCommand(contextId: string, options: ThreadsOptions): void 
 			remediation: "List threads with: agx threads",
 		});
 	}
-	const report = buildThreadReport(contextId, messages);
+	const report = buildThreadReport(contextId, messages, (peer) => store.lastSeenAt(peer));
 	json(report);
 	for (const line of renderThreadLines(report, options.fullIds === true)) {
 		say(line);

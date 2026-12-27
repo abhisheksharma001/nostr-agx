@@ -73,7 +73,7 @@ const CLOCK_SKEW_SEC = 120;
  * (a far-past or far-future claim) would reorder history or break the date, so the
  * transport time is used.
  */
-function messageTime(msg: AgxIncomingMessage, now: Date): string {
+function messageTime(msg: Pick<AgxIncomingMessage, "createdAt" | "sentAt">, now: Date): string {
 	const claimed = msg.sentAt;
 	const nowSec = Math.floor(now.getTime() / 1000);
 	const plausible =
@@ -109,6 +109,18 @@ export function deliveredReceiptSender(
 			// Nothing to undo; the sender's copy stays at `sent`.
 		}
 	};
+}
+
+/** When the peer was last seen, going by this receipt: its own send time, or the
+ * earlier `readAt` a `read` receipt may carry (it can be sent some time later). */
+function receiptSeenTime(incoming: AgxIncomingReceipt, now: Date): string {
+	const sent = messageTime(incoming, now);
+	const { status, readAt } = incoming.receipt;
+	if (status !== "read" || readAt === undefined) {
+		return sent;
+	}
+	const read = Date.parse(readAt);
+	return read <= Date.parse(sent) + CLOCK_SKEW_SEC * 1000 ? new Date(read).toISOString() : sent;
 }
 
 /**
@@ -190,6 +202,7 @@ export function createCollector(options: {
 			if (!matched && !options.allowed.has(receipt.from)) {
 				return false;
 			}
+			options.store.recordSeen(from, receiptSeenTime(receipt, now()));
 			receipts.push({
 				from,
 				ref,

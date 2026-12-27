@@ -130,8 +130,20 @@ describe("agx thread: last seen", () => {
 		expect((await thread()).json.lastSeenAt).toBe(newest);
 	});
 
-	it("is not set by a receipt from someone the message was not sent to", async () => {
+	it("is not set for this contact by another contact's receipt", async () => {
 		await receipt("eve", "read");
+		expect((await thread()).json).not.toHaveProperty("lastSeenAt");
+	});
+
+	it("counts an allowed contact's receipt for something not in the history, such as a task", async () => {
+		const start = Date.now();
+		await receipt("alice", "delivered", { refEventId: "ab".repeat(32) });
+		expectBetween((await thread()).json.lastSeenAt, start);
+	});
+
+	it("ignores an unrelated receipt from a contact who is no longer allowed", async () => {
+		await ok("--profile", "bob", "identity", "deny", npub.alice);
+		await receipt("alice", "delivered", { refEventId: "ab".repeat(32) });
 		expect((await thread()).json).not.toHaveProperty("lastSeenAt");
 	});
 });

@@ -60,6 +60,9 @@ const heldSchema = z.looseObject({
 
 export const MESSAGES_FILE = "messages.jsonl";
 export const HELD_FILE = "held.jsonl";
+/** Per contact (npub), the time of the newest receipt from them. Kept beside the
+ * history so the message and held files keep their format. */
+export const LAST_SEEN_FILE = "last-seen.json";
 /**
  * Changes made by commands that cannot take the profile lock because `serve` holds it
  * for hours: `send`, `held allow|ignore|block`, `thread --mark-read`. One small file
@@ -123,6 +126,15 @@ function writeLines(path: string, records: unknown[], unknown: string[]): void {
 	writePrivateText(path, [...records.map((record) => JSON.stringify(record)), ...unknown].map((line) => `${line}\n`).join(""));
 }
 
+/** A missing or unreadable file means nothing is known; the next receipt rewrites it. */
+function readLastSeen(path: string): Map<string, string> {
+	try {
+		return new Map(Object.entries(z.record(z.string(), z.iso.datetime()).parse(JSON.parse(readFileSync(path, "utf8")))));
+	} catch {
+		return new Map();
+	}
+}
+
 function heldText(text: string): string {
 	return text.length > MAX_HELD_TEXT_CHARS ? `${text.slice(0, MAX_HELD_TEXT_CHARS)}\n[cut off]` : text;
 }
@@ -170,6 +182,9 @@ export class MessageStore {
 	private held: HeldSender[];
 	private messagesDirty = false;
 	private heldDirty = false;
+	private readonly lastSeenPath: string;
+	private readonly lastSeen: Map<string, string>;
+	private lastSeenDirty = false;
 	/** Lines a newer version wrote that this one keeps but does not read. */
 	private messagesUnknown: string[];
 	private heldUnknown: string[];
@@ -197,6 +212,8 @@ export class MessageStore {
 	) {
 		this.messagesPath = join(dir, MESSAGES_FILE);
 		this.heldPath = join(dir, HELD_FILE);
+		this.lastSeenPath = join(dir, LAST_SEEN_FILE);
+		this.lastSeen = readLastSeen(this.lastSeenPath);
 		this.maxMessages = options.maxMessages ?? Number.POSITIVE_INFINITY;
 		// Read in the opposite order to `flush()`, which writes the history, then the held list,
 		// then deletes the queued files. A reader that read the history first and the queue last
@@ -519,6 +536,18 @@ export class MessageStore {
 		return true;
 	}
 
+	/** `at` (ISO 8601, UTC) is when a receipt from `peer` was sent; only a newer time counts. */
+	recordSeen(peer: string, at: string): void {
+		if (at > (this.lastSeen.get(peer) ?? "")) {
+			this.lastSeen.set(peer, at);
+			this.lastSeenDirty = true;
+		}
+	}
+
+	lastSeenAt(peer: string): string | null {
+		return this.lastSeen.get(peer) ?? null;
+	}
+
 	/** Senders waiting for a decision. */
 	listHeld(): HeldSender[] {
 		return this.held.filter((h) => h.status === "held");
@@ -604,6 +633,10 @@ export class MessageStore {
 		if (this.heldDirty) {
 			writeLines(this.heldPath, this.held, this.heldUnknown);
 			this.heldDirty = false;
+		}
+		if (this.lastSeenDirty) {
+			writePrivateText(this.lastSeenPath, `${JSON.stringify(Object.fromEntries(this.lastSeen))}\n`);
+			this.lastSeenDirty = false;
 		}
 		// Only after the history is on disk, so a crash re-reads the spool.
 		for (const file of this.claimed) {

@@ -13,10 +13,17 @@ export interface ThreadReport {
 	peer: string;
 	subject: string | null;
 	messages: StoredMessage[];
+	/** Present once a receipt from `peer` has arrived: the time of the newest one. */
+	lastSeenAt?: string;
 }
 
-export function buildThreadReport(contextId: string, messages: StoredMessage[]): ThreadReport {
+export function buildThreadReport(
+	contextId: string,
+	messages: StoredMessage[],
+	lastSeenAt: (peer: string) => string | null = () => null,
+): ThreadReport {
 	const first = messages[0];
+	const seen = lastSeenAt(first?.peer ?? "");
 	return {
 		schema: THREAD_SCHEMA,
 		contextId,
@@ -24,6 +31,7 @@ export function buildThreadReport(contextId: string, messages: StoredMessage[]):
 		peer: first?.peer ?? "",
 		subject: messages.find((m) => m.subject !== null)?.subject ?? null,
 		messages,
+		...(seen === null ? {} : { lastSeenAt: seen }),
 	};
 }
 
@@ -58,5 +66,6 @@ export function renderMessageLines(m: StoredMessage, fullIds: boolean): string[]
 
 /** A thread as `serve` prints it. */
 export function renderThreadLines(report: ThreadReport, fullIds: boolean): string[] {
-	return report.messages.flatMap((m) => ["", ...renderMessageLines(m, fullIds)]);
+	const lines = report.messages.flatMap((m) => ["", ...renderMessageLines(m, fullIds)]);
+	return report.lastSeenAt === undefined ? lines : [...lines, "", `last seen ${report.lastSeenAt}`];
 }
