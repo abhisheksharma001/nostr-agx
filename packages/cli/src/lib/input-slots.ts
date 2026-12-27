@@ -91,6 +91,15 @@ const PEER_DECISION: Record<string, SlotSpec> = {
 	"--org": "identifier",
 };
 
+/** A profile named as an option: it is read from its own folder, so it follows the profile-name rule. */
+const PROFILE: SlotRule = { kind: "identifier", profileName: true };
+
+/** A room key on its way in (64 hex digits or base64): a key is expected here. */
+const ROOM_KEY: SlotKind = "secret";
+
+/** The relay a room command talks to, and the CA file it trusts for it. */
+const ROOM_RELAY: Record<string, SlotSpec> = { "--relay": LOCATION, "--ca": LOCATION };
+
 const HELD: Record<string, SlotSpec> = { "<npub>": "publicKey" };
 
 export const SLOTS: SlotTable = {
@@ -154,6 +163,13 @@ export const SLOTS: SlotTable = {
 		"--poll-interval": "identifier",
 		"--max-auto-depth": "identifier",
 		"--reply-text": MESSAGE,
+		"--room": "identifier",
+		"--room-relay": LOCATION,
+		"--room-events": "identifier",
+		"--room-ca": LOCATION,
+		"--room-key": ROOM_KEY,
+		"--spawn-handler": LOCATION,
+		"--spawn-owner": PROFILE,
 	},
 	gateway: { "--host": "identifier", "--port": "identifier", "--poll-interval": "identifier" },
 	"gateway key new": { "--label": "freeText" },
@@ -172,8 +188,25 @@ export const SLOTS: SlotTable = {
 		"--idle": "identifier",
 		"--dev-store": LOCATION,
 	},
-	request: { "<peer>": "publicKey", "<capability>": "identifier", "--payload": MESSAGE, "--timeout": "identifier" },
-	card: { "<peer>": "publicKey", "--relay": LOCATION },
+	request: { "<peer>": "publicKey", "<capability>": "identifier", "--payload": MESSAGE, "--timeout": "identifier", "--room": "identifier" },
+	card: { "<peer>": "publicKey", "--relay": LOCATION, "--skill": "identifier" },
+	"room create": {
+		"<taskId>": "freeText",
+		"--topic": "freeText",
+		"--name": "freeText",
+		"--channel-type": "identifier",
+		"--ttl": "identifier",
+		"--participant": "publicKey",
+		...ROOM_RELAY,
+	},
+	"room staff": { "<channelId>": "identifier", "<participants...>": "publicKey", "--role": "identifier", ...ROOM_RELAY },
+	"room post": { "<channelId>": "identifier", "<message>": "freeText", "--status": "freeText", "--room-key": ROOM_KEY, ...ROOM_RELAY },
+	"room close": { "<channelId>": "identifier", ...ROOM_RELAY },
+	"room share": { "<channelId>": "identifier", "<recipients...>": "publicKey", "--key-stdin": "secret" },
+	"room rotate": { "<channelId>": "identifier", "[recipients...]": "publicKey", "--key-stdin": "secret" },
+	"room forget": { "<channelId>": "identifier" },
+	"room receive": { "--wait": "identifier" },
+	"room attest": { "--owner": PROFILE, "--conditions": "freeText" },
 	relay: { "--port": "identifier", "--tls-port": "identifier" },
 	"tailscale enable": {
 		"--auth-key": "secret",
@@ -189,6 +222,8 @@ export const SLOTS: SlotTable = {
 		"--tag": "identifier",
 		"--hostname": "identifier",
 		"--state-dir": LOCATION,
+		"--control-url": LOCATION,
+		"--tailnet": "identifier",
 	},
 	"tailscale up": { "--auth-key": "secret", "--auth-key-stdin": "secret", "--hostname": "identifier", "--state-dir": LOCATION },
 };
@@ -228,4 +263,11 @@ export const ENV_SLOTS: Record<string, SlotSpec> = {
 	AGX_NO_BROWSER: "identifier",
 	AGX_UI_DEV_STORE: "identifier",
 	AGX_ELLADEX_URL: LOCATION,
+	AGX_ROOM_RELAY: LOCATION,
+	AGX_ROOM_RELAY_CA: LOCATION,
+	AGX_ROOM_EVENTS: "identifier",
+	AGX_ROOM_KEY: ROOM_KEY,
+	AGX_SPAWN_EPHEMERAL: "identifier",
+	AGX_SPAWN_LIFELINE: "identifier",
+	AGX_TAILSCALE_CONTROL_URL: LOCATION,
 };
