@@ -150,18 +150,22 @@ const NIP44_EXTENDED_PREFIX_THRESHOLD = 65536;
  * That distinction is the whole reason this function exists as code rather than
  * a one-liner: a next-power-of-two model is ~2x pessimistic just above a power
  * of two, and this file previously carried one and described its output as a
- * "step function" with nothing in between. It is not. Overhead above a power of
- * two is capped at 12.5%.
+ * "step function" with nothing in between. It is not. Above 256 bytes the
+ * chunk is one eighth of the next power of two, so the padding is always under
+ * 12.5% of that next power of two (up to 256 bytes the chunk is a flat 32).
+ * For messages above 256 bytes, measured against the message itself, it can
+ * reach about 25%: 32,769 bytes pad to 40,960.
  *
- * Pinned against the spec's own test vector in events.test.ts
- * (`calc_padded_len(74123) === 81920`, where the power-of-two model says
- * 131072). That assertion is what would have caught the original error.
+ * The spec's own test vectors, including `calc_padded_len(65537) === 81920`,
+ * are pinned in events.test.ts. 74123 bytes is a mid-size example of what a
+ * next-power-of-two model gets wrong: it says 131072, the real answer is
+ * 81920.
  */
 export function nip44PaddedLen(plaintextBytes: number): number {
 	if (plaintextBytes <= 32) {
 		return 32;
 	}
-	const nextPower = 1 << (Math.floor(Math.log2(plaintextBytes - 1)) + 1);
+	const nextPower = 2 ** (Math.floor(Math.log2(plaintextBytes - 1)) + 1);
 	const chunk = nextPower <= 256 ? 32 : nextPower / 8;
 	return chunk * (Math.floor((plaintextBytes - 1) / chunk) + 1);
 }
@@ -317,6 +321,10 @@ export async function signMessageEvent(params: {
 	evidence?: ExchangeEvidence;
 	/** NIP-13 difficulty to mine the wrap to (default {@link AGX_POW_BITS}). */
 	powBits?: number;
+	/** The encryption scheme chosen for this recipient (see "Encryption
+	 * negotiation" in `@nostr-agx/core`'s SPEC.md). Defaults to `nip44`. A scheme
+	 * this build has no seal for throws `AgxNoCommonEncryptionError`. */
+	encryption?: string;
 }): Promise<WrappedAgxEvent & { payload: ExchangePayload }> {
 	const payload = buildExchangePayload({
 		text: params.text,
@@ -350,6 +358,7 @@ export async function signMessageEvent(params: {
 		recipientPubkey: params.recipientPubkey,
 		nowSec: params.nowSec,
 		powBits: params.powBits,
+		encryption: params.encryption,
 	});
 	return { event, rumorId: rumor.id, payload };
 }

@@ -1,10 +1,13 @@
 import {
+	AgxPendingRequestStoreError,
+	AgxRequestUnknownError,
 	AgxTaskFailedError,
 	type AutoReplyGuard,
 	DEFAULT_AUTO_REPLY_LIMITS,
 	DEFAULT_CONTENT_TYPE,
 	matchesCapability,
 	randomId,
+	type TaskStatusUpdate,
 } from "@nostr-agx/core";
 import {
 	type AgxSigner,
@@ -15,10 +18,11 @@ import {
 	resolvePeerCardWithStatus,
 	resolvePeerRelays,
 	toNpub,
+	type WebSocketImpl,
 } from "@nostr-agx/nostr";
-import { isPastedSecretKey } from "../peer.js";
 import type { NewOutboundMessage } from "../store/types.js";
-import { ApiError, integer, isRecord, text } from "./http.js";
+import { ApiError, integer, isRecord, mayHoldSecretKey, text } from "./http.js";
+import type { RecoveredTaskOperation } from "./idempotency.js";
 import type { Requester } from "./requester.js";
 
 /**
@@ -40,6 +44,9 @@ export interface OperationDeps {
 	signer: AgxSigner;
 	publicKey: string;
 	transport: NostrTransport;
+	/** Same WebSocket implementation the transport uses, for direct discovery
+	 * calls that bypass the transport's own caches. */
+	ws: WebSocketImpl;
 	requester: Requester;
 	guard: AutoReplyGuard;
 	/** Keeps a sent message in the profile's history, as `agx send` does. */
@@ -57,10 +64,25 @@ function peerOf(value: unknown): string {
 	const input = text(value).trim();
 	const hex = normalizePubkey(input);
 	if (!hex) {
-		const shown = isPastedSecretKey(input) ? "a secret key (nsec1…), which is not shown here" : `"${input}"`;
+		const shown = mayHoldSecretKey(input) ? "a secret key (nsec1…), which is not shown here" : `"${input}"`;
 		throw new ApiError(400, "invalid_peer", `The agent must be an npub1… key or a 64-character hex public key, not ${shown}`);
 	}
 	return hex;
+}
+
+/**
+ * A capability is a name such as `invoice.review`. It goes to the other agent
+ * inside the request and onto the Agent Card, so a pasted secret key is refused
+ * here, before anything is sent, and is never repeated.
+ */
+function refuseSecretCapability(capability: string): void {
+	if (mayHoldSecretKey(capability)) {
+		throw new ApiError(
+			400,
+			"invalid_request",
+			"The capability must be a name such as invoice.review, not a secret key (nsec1…), which is not shown here",
+		);
+	}
 }
 
 function messageOf(error: unknown): string {
@@ -85,6 +107,7 @@ export function parseTaskRequest(input: unknown): TaskRequest {
 	if (!capability) {
 		throw new ApiError(400, "invalid_request", "Capability is empty");
 	}
+	refuseSecretCapability(capability);
 	if (capability.length > MAX_CAPABILITY_CHARS) {
 		throw new ApiError(400, "invalid_request", `Capability names can be at most ${MAX_CAPABILITY_CHARS} characters`);
 	}
@@ -102,13 +125,97 @@ export function parseTaskRequest(input: unknown): TaskRequest {
 	};
 }
 
+async function awaitTaskResult(
+	deps: OperationDeps,
+	req: TaskRequest,
+	result: Promise<unknown>,
+	recovered = false,
+): Promise<Record<string, unknown>> {
+	let output: unknown;
+	try {
+		output = await result;
+	} catch (error) {
+		const message = messageOf(error);
+		// By type or code only: a remote peer's failure is a plain Error carrying the
+		// peer's own text, so matching text would let it pose as a local condition.
+		const code = (error as { code?: unknown } | null)?.code;
+		if (error instanceof AgxRequestUnknownError || code === "result_unknown") {
+			throw new ApiError(
+				409,
+				"result_unknown",
+				"The gateway stopped before this task's outcome was recorded",
+				"The remote agent may have executed the task. Check its effects before submitting new work.",
+			);
+		}
+		if (error instanceof AgxPendingRequestStoreError || code === "pending_request_store_failed") {
+			throw new ApiError(
+				500,
+				"idempotency_store_failed",
+				"The task's pending correlation could not be stored",
+				(error as { mayHavePublished?: unknown }).mayHavePublished === false
+					? "Nothing was sent to the remote agent. Retry with a new key once the gateway can write its task store."
+					: "Do not retry with a different key until you have checked whether the remote agent executed the task.",
+			);
+		}
+		if (message.startsWith("AGX task requires input")) {
+			throw new ApiError(
+				422,
+				"input_required",
+				`${req.npub} requires interactive input to continue this task`,
+				"This gateway task endpoint cannot answer interactive prompts. Use an input-capable AGX client.",
+			);
+		}
+		// The peer's own failure report: an `AgxPublicError` message, or `handler
+		// failed` for an error it kept to itself. Its text never reaches the checks
+		// below, which are for this client's own errors: a peer's "AGX request:
+		// encoded payload exceeds..." would get the retryable 413, free the
+		// idempotency key, and let a retry send the task again. (The input check
+		// above does read peer text, as a peer refuses input it cannot ask for that
+		// way; 422 is not retryable, so the key stays.)
+		if (error instanceof AgxTaskFailedError) {
+			throw new ApiError(502, "task_failed", `${req.npub} reported that the task failed: ${message}`);
+		}
+		// This client's own planned stop (the gateway shutting down), not the peer's
+		// word: the peer's failure was classified above. Nothing from the error text
+		// goes to the caller, and the code is the one the task store already uses.
+		if (message === "AGX client stopped") {
+			throw new ApiError(503, "gateway_stopping", "The gateway is stopping");
+		}
+		if (message.startsWith("AGX request timed out")) {
+			throw new ApiError(
+				504,
+				"timeout",
+				recovered
+					? `No result from ${req.npub} by its original deadline`
+					: `No result from ${req.npub} within ${req.timeoutSec} seconds`,
+				`AGX denies by default and a denied request gets no reply, so first check that the agent has allowed this one (${deps.npub}). Then check that it is running, serves "${req.capability}", and shares a relay with this agent or advertises its relays.`,
+			);
+		}
+		if (message.startsWith("AGX request: encoded payload exceeds")) {
+			throw new ApiError(413, "payload_too_large", message);
+		}
+		if (message.startsWith("AGX request:")) {
+			throw new ApiError(502, "publish_failed", message);
+		}
+		throw new ApiError(502, "task_failed", `${req.npub} reported that the task failed: ${message}`);
+	}
+	return { peer: req.npub, capability: req.capability, status: "completed", output };
+}
+
 export async function runTaskRequest(
 	deps: OperationDeps,
 	req: TaskRequest,
 	signal?: AbortSignal,
+	storageKey?: string,
+	onTaskStatus?: (update: TaskStatusUpdate) => void | Promise<void>,
 ): Promise<Record<string, unknown>> {
 	if (req.checkCard) {
-		const { card, reachable } = await resolvePeerCardWithStatus(req.peer, deps.relays, deps.signer);
+		const { card, reachable } = await resolvePeerCardWithStatus(
+			req.peer,
+			deps.relays,
+			deps.signer,
+			deps.ws,
+		);
 		if (!reachable) {
 			throw new ApiError(
 				503,
@@ -130,46 +237,34 @@ export async function runTaskRequest(
 		}
 	}
 
-	let output: unknown;
-	try {
-		output = await deps.requester.request(req.peer, req.capability, req.payload, req.timeoutSec * 1000, signal);
-	} catch (error) {
-		const message = messageOf(error);
-		if (message.startsWith("AGX task requires input")) {
-			throw new ApiError(
-				422,
-				"input_required",
-				`${req.npub} requires interactive input to continue this task`,
-				"This gateway task endpoint cannot answer interactive prompts. Use an input-capable AGX client.",
-			);
-		}
-		// The peer's own failure report: an `AgxPublicError` message, or `handler
-		// failed` for an error it kept to itself. Its text never reaches the checks
-		// below, which are for this client's own errors: a peer's "AGX request:
-		// encoded payload exceeds..." would get the retryable 413, free the
-		// idempotency key, and let a retry send the task again. (The input check
-		// above does read peer text, as a peer refuses input it cannot ask for that
-		// way; 422 is not retryable, so the key stays.)
-		if (error instanceof AgxTaskFailedError) {
-			throw new ApiError(502, "task_failed", `${req.npub} reported that the task failed: ${message}`);
-		}
-		if (message.startsWith("AGX request timed out")) {
-			throw new ApiError(
-				504,
-				"timeout",
-				`No result from ${req.npub} within ${req.timeoutSec} seconds`,
-				`AGX denies by default and a denied request gets no reply, so first check that the agent has allowed this one (${deps.npub}). Then check that it is running, serves "${req.capability}", and shares a relay with this agent or advertises its relays.`,
-			);
-		}
-		if (message.startsWith("AGX request: encoded payload exceeds")) {
-			throw new ApiError(413, "payload_too_large", message);
-		}
-		if (message.startsWith("AGX request:")) {
-			throw new ApiError(502, "publish_failed", message);
-		}
-		throw new ApiError(502, "task_failed", `${req.npub} reported that the task failed: ${message}`);
-	}
-	return { peer: req.npub, capability: req.capability, status: "completed", output };
+	return awaitTaskResult(
+		deps,
+		req,
+		deps.requester.request(
+			req.peer,
+			req.capability,
+			req.payload,
+			req.timeoutSec * 1000,
+			signal,
+			storageKey,
+			onTaskStatus,
+		),
+	);
+}
+
+export async function runRecoveredTaskRequest(
+	deps: OperationDeps,
+	operation: RecoveredTaskOperation,
+): Promise<Record<string, unknown>> {
+	return awaitTaskResult(deps, {
+		peer: operation.peer,
+		npub: toNpub(operation.peer),
+		capability: operation.capability,
+		payload: {},
+		timeoutSec: 0,
+		checkCard: false,
+		background: true,
+	}, operation.result, true);
 }
 
 /** `POST /v1/messages`: send an encrypted message. */
@@ -198,6 +293,13 @@ export async function sendMessage(deps: OperationDeps, input: unknown): Promise<
 		perPeerPerHour: integer(req.maxPerHour, "maxPerHour", DEFAULT_AUTO_REPLY_LIMITS.perPeerPerHour, { min: 1, max: 1_000_000 }),
 	};
 	const contextId = text(req.contextId).trim() || randomId();
+	if (mayHoldSecretKey(contextId)) {
+		throw new ApiError(
+			400,
+			"invalid_request",
+			"The conversation ID must be a short id, not a secret key (nsec1…), which is not shown here",
+		);
+	}
 	if (contextId.length > MAX_CONTEXT_ID) {
 		throw new ApiError(400, "invalid_request", `Conversation ID is longer than ${MAX_CONTEXT_ID} characters`);
 	}
@@ -227,6 +329,11 @@ export async function sendMessage(deps: OperationDeps, input: unknown): Promise<
 			res.rejected.length > 0
 				? res.rejected.map((r) => `${r.relay} (${r.error})`).join("; ")
 				: res.errors.join("; ") || "unknown error";
+		// About the peer's Agent Card, not about the request: a conflict, not a
+		// malformed message. The text is the transport's own fixed sentence.
+		if (res.code === "no_common_encryption") {
+			throw new ApiError(409, "no_common_encryption", detail);
+		}
 		if (res.total === 0) {
 			throw new ApiError(400, "message_rejected", detail);
 		}
@@ -277,9 +384,11 @@ export async function readCard(
 	query: URLSearchParams,
 ): Promise<Record<string, unknown>> {
 	const peer = peerOf(peerInput);
+	const capability = (query.get("capability") ?? "").trim();
+	refuseSecretCapability(capability);
 	const [{ card, reachable }, relays] = await Promise.all([
-		resolvePeerCardWithStatus(peer, deps.relays, deps.signer),
-		resolvePeerRelays(peer, deps.relays, deps.signer).catch(() => [] as string[]),
+		resolvePeerCardWithStatus(peer, deps.relays, deps.signer, deps.ws),
+		resolvePeerRelays(peer, deps.relays, deps.signer, deps.ws).catch(() => [] as string[]),
 	]);
 	if (!reachable) {
 		throw new ApiError(
@@ -291,7 +400,6 @@ export async function readCard(
 	}
 	const nip05Verified =
 		card?.nip05 && query.get("verifyNip05") !== "false" ? await verifyNip05(card.nip05, peer) : null;
-	const capability = (query.get("capability") ?? "").trim();
 	return {
 		npub: toNpub(peer),
 		pubkey: peer,

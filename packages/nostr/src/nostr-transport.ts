@@ -1,8 +1,10 @@
+import { GIFT_WRAP_KIND } from "./kinds";
 import {
 	type AgxIncomingMessage,
 	type AgxIncomingReceipt,
 	type AgxLogger,
 	type AgxPollResult,
+	type AgxPublishRefusalCode,
 	type AgxResolvedPeer,
 	type AgxTransport,
 	type AgxTransportListenerOptions,
@@ -18,14 +20,21 @@ import {
 import type { Event } from "nostr-tools";
 import { normalizePubkey } from "./address";
 import {
-	type AgentCard,
-	buildCard,
+	buildCardWithWarnings,
+	type ResolvedPeerRelays,
 	resolveNip05,
-	resolvePeerCard,
-	resolvePeerRelays,
+	resolvePeerCardWithStatus,
+	resolvePeerRelaysWithPins,
 	signCardEvent,
 	signRelayListEvent,
 } from "./discovery";
+import {
+	AgxNoCommonEncryptionError,
+	chooseEncryption,
+	hasCommonEncryption,
+	SUPPORTED_ENCRYPTION,
+} from "./encryption";
+import type { AgentCardExtension, AgentSkill } from "./typed-card";
 import {
 	AgxPayloadTooLargeError,
 	exchangeMessagePlaintextBytes,
@@ -49,13 +58,23 @@ import {
 	pollInbox,
 	publishToRelays,
 	type RelayFailureKind,
+	type RelayWebSocketSelector,
 } from "./relay-pool";
+import {
+	createProxyWebSocket,
+	type DnsLookup,
+	isBorrowedRelayProxy,
+	type RelayProxyHandle,
+	type RelayProxyInput,
+	RelayProxyError,
+	resolveRelayProxy,
+} from "./relay-proxy";
 import {
 	type AgxSigner,
 	type AgxSignerUnavailableError,
 	isSignerUnavailable,
 } from "./signer";
-import { configureWebSocket, type WebSocketImpl } from "./ws";
+import type { WebSocketImpl } from "./ws";
 import type { Subscription } from "nostr-tools/relay";
 
 export interface NostrTransportConfig {
@@ -68,6 +87,16 @@ export interface NostrTransportConfig {
 	ws?: WebSocketImpl;
 	/** Optional logger (default no-op). */
 	logger?: AgxLogger;
+	/**
+	 * Route relay WebSockets through a SOCKS5 proxy: a URL, a started handle
+	 * (whose `stop()` this transport will call), or a lazy resolver.
+	 *
+	 * Opt-in and transport-only — the exchange stays plain Nostr. A bare URL is
+	 * borrowed (the transport leaves it running); a handle is owned (the
+	 * transport stops it). A provider that starts a local proxy can return a
+	 * ready-made lazy resolver.
+	 */
+	relayProxy?: RelayProxyInput;
 }
 
 function nowSec(): number {
@@ -91,7 +120,22 @@ interface CacheEntry<T> {
  * (ingest.ts's `pollOneTeam`). Keyed on transport identity + relay set, not
  * just peer pubkey — different teams query different relays, so pubkey-only
  * keying would leak one team's resolution to another. */
-const peerRelayCache = new Map<string, CacheEntry<string[]>>();
+const peerRelayCache = new Map<string, CacheEntry<ResolvedPeerRelays>>();
+
+/** Fail-closed lookup for peer relays. The addresses come from the public-DNS
+ * SSRF check in discovery; anything not vetted is rejected rather than handed
+ * to the proxy's resolver. */
+function pinnedLookup(pins: Map<string, string[]>): DnsLookup {
+	return (hostname, _options, callback) => {
+		const addresses = pins.get(hostname.toLowerCase());
+		const address = addresses?.[0];
+		if (!address) {
+			callback(new Error(`No vetted address for peer relay host ${hostname}`));
+			return;
+		}
+		callback(null, address, address.includes(":") ? 6 : 4);
+	};
+}
 
 /** Sweeps expired entries on write; nothing else bounds this map's size. */
 function evictExpired(cache: Map<string, CacheEntry<unknown>>): void {
@@ -103,9 +147,20 @@ function evictExpired(cache: Map<string, CacheEntry<unknown>>): void {
 	}
 }
 
-/** Test-only: clears the module-scoped cache between test cases. */
+/** Same reason and same key as {@link peerRelayCache}: a host that builds a new
+ * transport per send or per tick would otherwise look a peer's card up again on
+ * every one of them. */
+const peerCardCache = new Map<string, CacheEntry<AgxResolvedPeer["card"]>>();
+
+/** Test-only: clears the module-scoped caches between test cases. */
 export function __resetPeerRelayCacheForTests(): void {
 	peerRelayCache.clear();
+	peerCardCache.clear();
+}
+
+/** Test-only: how many peer cards are cached right now. */
+export function __peerCardCacheSizeForTests(): number {
+	return peerCardCache.size;
 }
 
 /**
@@ -123,16 +178,27 @@ export class NostrTransport implements AgxTransport {
 	private readonly publicKey: string;
 	private readonly relays: string[];
 	private readonly logger?: AgxLogger;
-	/** Per-peer Agent Card cache (keyed by hex pubkey). Instance-scoped,
-	 * unlike `peerRelayCache` above (see its comment for why that one isn't). */
-	private readonly peerCardCache = new Map<
-		string,
-		CacheEntry<AgxResolvedPeer["card"]>
-	>();
-
 	private readonly ws?: WebSocketImpl | undefined;
+	/** Same proxy, but with local-DNS SOCKS semantics and a vetted-address
+	 * lookup. Used only for peer-advertised relays. */
+	private readonly pinnedWs?: WebSocketImpl;
+	/** hostname → public addresses vetted by the peer-relay SSRF guard. This is
+	 * the SAME map the pinned lookup in `create()` closes over — `recordPeerPins`
+	 * writes it and the lookup reads it at dial time, so the constructor must
+	 * keep the map itself, never copy it. */
+	private readonly peerDnsPins: Map<string, string[]>;
+	/** The proxy this transport dials through, when one is configured. */
+	private relayProxy?: RelayProxyHandle;
+	/** Set once `stop()` has released the proxy, so a restart fails clearly. */
+	private proxyReleased = false;
 	private onMessageHandlers = new Set<(msg: AgxIncomingMessage) => void | Promise<void>>();
 	private onReceiptHandlers = new Set<(receipt: AgxIncomingReceipt) => void | Promise<void>>();
+	/**
+	 * Host-level gift-wrap rumors (rumors that open for us but do not route as
+	 * a message or receipt). The transport is agnostic of what they mean — the
+	 * handler decides and may claim them.
+	 */
+	private onGiftWrapHandlers = new Set<(unwrapped: UnwrappedRumor) => boolean | Promise<boolean>>();
 	private messageListenerOptions = new Map<
 		(msg: AgxIncomingMessage) => void | Promise<void>,
 		AgxTransportListenerOptions | undefined
@@ -149,65 +215,182 @@ export class NostrTransport implements AgxTransport {
 	 * synchronous (the `AgxTransport` contract) even for a remote signer. */
 	static async create(config: NostrTransportConfig): Promise<NostrTransport> {
 		const publicKey = await config.signer.getPublicKey();
-		return new NostrTransport(config, publicKey);
+		let proxy: RelayProxyHandle | undefined;
+		try {
+			proxy = await resolveRelayProxy(config.relayProxy);
+			const ws = proxy
+				? await createProxyWebSocket(proxy.url, config.ws)
+				: config.ws;
+			// The pinned lookup below closes over THIS map, and the constructor
+			// keeps it as `this.peerDnsPins` — not a copy of it. `recordPeerPins`
+			// fills it as peer relays are vetted, and the lookup must read those
+			// entries at dial time. Binding the lookup to a throwaway local map
+			// instead made every pinned lookup fail with "No vetted address", so
+			// a proxied transport could not reach ANY relay a peer advertised.
+			const peerDnsPins = new Map<string, string[]>();
+			const pinnedWs = proxy
+				? await createProxyWebSocket(proxy.url, config.ws, {
+						dns: "pinned",
+						lookup: pinnedLookup(peerDnsPins),
+					})
+				: undefined;
+			return new NostrTransport(
+				config,
+				publicKey,
+				ws,
+				proxy,
+				pinnedWs,
+				peerDnsPins,
+			);
+		} catch (error) {
+			await proxy?.stop().catch(() => undefined);
+			throw error;
+		}
 	}
 
-	private constructor(config: NostrTransportConfig, publicKey: string) {
-		configureWebSocket(config.ws);
+	private constructor(
+		config: NostrTransportConfig,
+		publicKey: string,
+		ws: WebSocketImpl | undefined,
+		proxy: RelayProxyHandle | undefined,
+		pinnedWs: WebSocketImpl | undefined,
+		peerDnsPins: Map<string, string[]>,
+	) {
 		this.signer = config.signer;
 		this.publicKey = publicKey;
 		this.relays = config.relays;
 		this.logger = config.logger;
+		this.ws = ws;
+		this.pinnedWs = pinnedWs;
+		// Shared, not copied: the pinned lookup closes over this exact map, so
+		// entries `recordPeerPins` adds later have to be visible to it.
+		this.peerDnsPins = peerDnsPins;
+		this.relayProxy = proxy;
+	}
+
+	/** The SOCKS5 URL in use, if any. Useful for logs and diagnostics. */
+	get relayProxyUrl(): string | undefined {
+		return this.relayProxy?.url;
+	}
+
+	/** The WebSocket implementation this transport dials through — the
+	 * proxy-wrapped one when a relay proxy is configured. Hosts making DIRECT
+	 * discovery calls outside the transport (the gateway's agent-card lookups)
+	 * must pass this, not the bare class they injected: a raw `ws` subclass
+	 * receives no SOCKS agent, so with Tailscale on those lookups dial the
+	 * relay directly and fail on names only the proxy's DNS can resolve. */
+	get webSocket(): WebSocketImpl | undefined {
+		return this.ws;
 	}
 
 	whoami(): string {
 		return this.publicKey;
 	}
 
-	/** Relays sorted so `[a,b]` and `[b,a]` share a cache entry. */
+	/** Relays sorted so `[a,b]` and `[b,a]` share a cache entry. Keys both the
+	 * peer relay list and the peer card. */
 	private peerRelayCacheKey(pubkey: string): string {
 		return `${this.publicKey}|${[...this.relays].sort().join(",")}|${pubkey}`;
 	}
 
 	/** Resolve a peer's NIP-65 relays, memoized for {@link PEER_CACHE_TTL_MS}.
 	 * Best-effort: a resolution failure caches an empty list so a peer with no (or
-	 * an unreachable) relay list isn't re-dialed on every send within the TTL. */
-	private async cachedPeerRelays(pubkey: string): Promise<string[]> {
+	 * an unreachable) relay list isn't re-dialed on every send within the TTL.
+	 * The vetted addresses are also recorded for the pinned-DNS proxy. */
+	private async cachedPeerRelays(
+		pubkey: string,
+	): Promise<ResolvedPeerRelays> {
 		const key = this.peerRelayCacheKey(pubkey);
 		const hit = peerRelayCache.get(key);
 		if (hit && hit.expires > Date.now()) {
+			this.recordPeerPins(hit.value.pins);
 			return hit.value;
 		}
-		const relays = await resolvePeerRelays(
+		const empty: ResolvedPeerRelays = {
+			relays: [],
+			pins: new Map<string, string[]>(),
+		};
+		const resolved = await resolvePeerRelaysWithPins(
 			pubkey,
 			this.relays,
 			this.signer,
-		).catch(() => [] as string[]);
+			this.ws,
+		).catch(() => empty);
+		this.recordPeerPins(resolved.pins);
 		evictExpired(peerRelayCache);
 		peerRelayCache.set(key, {
-			value: relays,
+			value: resolved,
 			expires: Date.now() + PEER_CACHE_TTL_MS,
 		});
-		return relays;
+		return resolved;
 	}
 
-	/** Resolve a peer's Agent Card, memoized for {@link PEER_CACHE_TTL_MS}. */
+	private recordPeerPins(pins: Map<string, string[]>): void {
+		for (const [host, addresses] of pins) {
+			this.peerDnsPins.set(host, addresses);
+		}
+	}
+
+	/** Peer relays (whose hostnames were vetted locally) must not be handed to a
+	 * remote-DNS proxy for a second resolution. */
+	private webSocketForRelay(url: string): WebSocketImpl | undefined {
+		try {
+			const host = new URL(url).hostname.toLowerCase();
+			return this.peerDnsPins.has(host) ? this.pinnedWs : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Resolve a peer's Agent Card, memoized for {@link PEER_CACHE_TTL_MS}. The
+	 * cache is module-scoped and keyed like {@link peerRelayCache}, so it survives
+	 * a fresh transport and is not shared between identities or relay sets.
+	 *
+	 * Our own card is never cached: it can be replaced behind this process's
+	 * back (a lookup under way while we publish, or another process advertising),
+	 * so a stored copy can be wrong at once. Reading it is rare and never on the
+	 * send path, so it is looked up every time. */
 	private async cachedPeerCard(
 		pubkey: string,
 	): Promise<AgxResolvedPeer["card"]> {
-		const hit = this.peerCardCache.get(pubkey);
+		if (pubkey === this.publicKey) {
+			const own = await resolvePeerCardWithStatus(
+				pubkey,
+				this.relays,
+				this.signer,
+				this.ws,
+			).catch(() => null);
+			return own?.card ?? null;
+		}
+		const key = this.peerRelayCacheKey(pubkey);
+		const hit = peerCardCache.get(key);
 		if (hit && hit.expires > Date.now()) {
 			return hit.value;
 		}
-		const card = await resolvePeerCard(
+		const status = await resolvePeerCardWithStatus(
 			pubkey,
 			this.relays,
 			this.signer,
+			this.ws,
 		).catch(() => null);
-		this.peerCardCache.set(pubkey, {
-			value: card,
-			expires: Date.now() + PEER_CACHE_TTL_MS,
-		});
+		const card = status?.card ?? null;
+		// Remember an answer, not a failure: when no relay could be read (or the
+		// lookup threw) nothing was learned about the peer, and caching "no card"
+		// would hold it to the legacy scheme for the whole window. This send still
+		// reads it as legacy, as it always has; the next one asks again.
+		// Nor a card that would be refused: the refusal tells the user to ask the
+		// peer to list a scheme we send, so the next send must see it when they
+		// do. Each send to such a peer looks it up again, and publishes nothing.
+		if (
+			(card !== null || status?.reachable === true) &&
+			hasCommonEncryption(card?.encryption, SUPPORTED_ENCRYPTION)
+		) {
+			evictExpired(peerCardCache);
+			peerCardCache.set(key, {
+				value: card,
+				expires: Date.now() + PEER_CACHE_TTL_MS,
+			});
+		}
 		return card;
 	}
 
@@ -234,6 +417,9 @@ export class NostrTransport implements AgxTransport {
 		accepted: number;
 		total: number;
 		errors: string[];
+		/** Why nothing was sent, when it can be named in a form a caller can act on
+		 * (see {@link AgxPublishRefusalCode}). Absent otherwise. */
+		code?: AgxPublishRefusalCode;
 		/** Which relays did not take it, why, and WHICH KIND of failure it was —
 		 * index-preserved, unlike a flat error list, because "which relay, and
 		 * did it answer" is the whole question here.
@@ -401,6 +587,41 @@ export class NostrTransport implements AgxTransport {
 				rejected: [],
 			};
 		}
+		// The message's time is the time of the CALL. Read it here, before the
+		// first await: the lookup below can take seconds, and a caller's clock (the
+		// trigger tests backdate a message by mocking `Date.now` around the call)
+		// is only read synchronously.
+		const sentAt = nowSec();
+		// The peer's relay list is needed after signing, and does not depend on
+		// anything here, so ask for it now, beside the card: a cold send waits for
+		// the slower of the two lookups, not their sum. Nothing awaits it yet, so a
+		// failure is only collected below (and `cachedPeerRelays` never rejects
+		// for a failed resolution anyway).
+		const peerRelaysLookup = this.cachedPeerRelays(recipient);
+		peerRelaysLookup.catch(() => undefined);
+		// NOS-30: choose the scheme from the peer's Agent Card before the message
+		// is signed or encrypted. The card comes through a 10-minute cache that
+		// outlives the transport (the same key as the relay list's), so a peer is
+		// looked up once per window for an identity and relay set, not once per
+		// send; a card that would be refused is not kept, so it is looked up on
+		// each send. No card, or a card we cannot read at all, reads as legacy `nip44`,
+		// which is what every send did before. A peer that lists nothing we
+		// support is refused here. The scheme chosen goes on to build the seal
+		// below (`signMessageEvent`), which refuses one it has no seal for rather
+		// than falling back to `nip44`; the list is passed in explicitly so the
+		// two always agree on what "supported" means.
+		let scheme: string;
+		try {
+			scheme = chooseEncryption(
+				(await this.cachedPeerCard(recipient))?.encryption,
+				SUPPORTED_ENCRYPTION,
+			);
+		} catch (err) {
+			if (err instanceof AgxNoCommonEncryptionError) {
+				return this.refusedNoCommonEncryption(recipient, message.contextId, err);
+			}
+			throw err;
+		}
 		let event: Event;
 		let rumorId: string;
 		let payload: { contextId: string };
@@ -414,12 +635,18 @@ export class NostrTransport implements AgxTransport {
 				contentType: message.contentType,
 				autoDepth: message.autoDepth,
 				evidence: message.evidence,
-				nowSec: nowSec(),
+				nowSec: sentAt,
+				encryption: scheme,
 			});
 			event = signed.event;
 			rumorId = signed.rumorId;
 			payload = signed.payload;
 		} catch (err) {
+			// The chosen scheme has no seal behind it: fail closed with the same
+			// refusal, nothing signed or encrypted, never a quiet `nip44`.
+			if (err instanceof AgxNoCommonEncryptionError) {
+				return this.refusedNoCommonEncryption(recipient, message.contextId, err);
+			}
 			// An oversize payload (serialized past NIP-44's cap) must fail cleanly,
 			// not surface encrypt's throw as a 500 / a misleading "publish failed".
 			if (err instanceof AgxPayloadTooLargeError) {
@@ -440,9 +667,15 @@ export class NostrTransport implements AgxTransport {
 			throw err;
 		}
 		// NIP-65: route to the recipient's relays ∪ ours (best-effort, cached).
-		const peerRelays = await this.cachedPeerRelays(recipient);
+		const { relays: peerRelays } = await peerRelaysLookup;
 		const targets = Array.from(new Set([...this.relays, ...peerRelays]));
-		const published = await publishToRelays(targets, event, this.signer);
+		const published = await publishToRelays(
+			targets,
+			event,
+			this.signer,
+			this.ws,
+			(url) => this.webSocketForRelay(url),
+		);
 
 		// "Some relay took it" is not the same as "the recipient can read it".
 		// The recipient polls THEIR relays, so if we know that set and every one
@@ -542,6 +775,32 @@ export class NostrTransport implements AgxTransport {
 		};
 	}
 
+	/** The result of a send refused because the peer lists no scheme this sender
+	 * can seal with: the same early-refusal shape as "too long" (nothing was
+	 * published, `total: 0`), plus the code that lets a caller tell it apart.
+	 * (The card and relay-list lookups have read from relays by then; no message
+	 * has been sent to any.) */
+	private refusedNoCommonEncryption(
+		recipient: string,
+		contextId: string | null | undefined,
+		err: AgxNoCommonEncryptionError,
+	) {
+		this.logger?.warn?.(
+			"AGX: no common encryption scheme with the recipient; not publishing",
+			{ recipient },
+		);
+		return {
+			ok: false,
+			eventId: "",
+			contextId: contextId ?? "",
+			accepted: 0,
+			total: 0,
+			errors: [err.message],
+			code: "no_common_encryption" as const,
+			rejected: [],
+		};
+	}
+
 	/** Whether a message body of `text` is DELIVERABLE — measured after
 	 * serialization (the JSON-escaped payload, not the raw text) and bounded by
 	 * what an arbitrary peer's relay will store, not by what NIP-44 can encrypt.
@@ -601,9 +860,15 @@ export class NostrTransport implements AgxTransport {
 		// A cache MISS here costs one resolution (RELAY_OP_TIMEOUT_MS +
 		// up to MAX_PEER_CANDIDATES DNS checks) — worth knowing when sizing
 		// ingest.ts's poll lease / cron maxDuration.
-		const peerRelays = await this.cachedPeerRelays(recipient);
+		const { relays: peerRelays } = await this.cachedPeerRelays(recipient);
 		const targets = Array.from(new Set([...this.relays, ...peerRelays]));
-		const published = await publishToRelays(targets, event, this.signer);
+		const published = await publishToRelays(
+			targets,
+			event,
+			this.signer,
+			this.ws,
+			(url) => this.webSocketForRelay(url),
+		);
 		return { ok: published.ok };
 	}
 
@@ -619,6 +884,7 @@ export class NostrTransport implements AgxTransport {
 			limit: opts.limit,
 			signer: this.signer,
 			logger: this.logger,
+			ws: this.ws,
 		});
 		// Opening a wrap is two ECDHs, the outer one against a one-time key that
 		// can never be cached — and the poll window re-covers two days of wraps
@@ -689,7 +955,7 @@ export class NostrTransport implements AgxTransport {
 			}
 			const opened = openMessageRumor(unwrapped);
 			if (opened) {
-				messages.push({
+				messages.push({					
 					from: opened.senderPubkey,
 					eventId: opened.eventId,
 					transportId: event.id,
@@ -707,6 +973,17 @@ export class NostrTransport implements AgxTransport {
 					...(opened.evidence ? { evidence: opened.evidence } : {}),
 				});
 			} else {
+				// Not a message: an unrouted gift-wrap rumor. A registered host
+				// handler may claim it (a host-level rumor type); unclaimed, it
+				// is counted malformed and discarded exactly as before. A
+				// CLAIMED wrap is also recorded in `discarded` — the host's
+				// seen-store then skips it on the next poll, so a claimed share
+				// is decided ONCE, not re-opened every poll for as long as the
+				// two-day wrap window covers it.
+				if (await this.fireGiftWrap(unwrapped)) {
+					discarded.push(event.id);
+					continue;
+				}
 				malformed += 1;
 				discarded.push(event.id);
 			}
@@ -740,11 +1017,11 @@ export class NostrTransport implements AgxTransport {
 		if (!pk) {
 			return { relays: [], card: null };
 		}
-		const [relays, card] = await Promise.all([
+		const [resolved, card] = await Promise.all([
 			this.cachedPeerRelays(pk),
 			this.cachedPeerCard(pk),
 		]);
-		return { relays, card };
+		return { relays: resolved.relays, card };
 	}
 
 	async verifyIdentity(
@@ -758,22 +1035,29 @@ export class NostrTransport implements AgxTransport {
 			pubkey: pk,
 			relays: this.relays,
 			signer: this.signer,
+			ws: this.ws,
 		}).catch(() => null);
 		return r
 			? { id: r.nip05, domain: r.nip05Domain, verified: true }
 			: null;
 	}
 
-	/** Advertise capabilities via the Agent Card (implements `AgxTransport.advertise`). */
+	/** Advertise capabilities and optional typed skills via the Agent Card. */
 	async advertise(
 		capabilities: string[],
-		meta?: { org?: string; nip05?: string | null; payloadTypes?: string[] },
+		meta?: {
+			org?: string;
+			nip05?: string | null;
+			payloadTypes?: string[];
+			skills?: AgentSkill[];
+		},
 	): Promise<{ ok: boolean }> {
 		return this.publishDiscovery({
 			org: meta?.org ?? "agent",
 			capabilities,
 			payloadTypes: meta?.payloadTypes ?? ["application/a2a+json"],
 			nip05: meta?.nip05 ?? null,
+			skills: meta?.skills,
 		});
 	}
 
@@ -785,8 +1069,10 @@ export class NostrTransport implements AgxTransport {
 		payloadTypes: string[];
 		nip05?: string | null;
 		encryption?: string[];
+		skills?: AgentSkill[];
+		extensions?: AgentCardExtension[];
 	}): Promise<{ ok: boolean }> {
-		const card: AgentCard = buildCard({
+		const { card, warnings } = buildCardWithWarnings({
 			org: params.org,
 			pubkey: this.publicKey,
 			nip05: params.nip05 ?? null,
@@ -794,24 +1080,77 @@ export class NostrTransport implements AgxTransport {
 			capabilities: params.capabilities,
 			payloadTypes: params.payloadTypes,
 			encryption: params.encryption,
+			skills: params.skills,
+			extensions: params.extensions,
 		});
+		for (const warning of warnings) {
+			this.logger?.warn?.("AGX: typed metadata left off the Agent Card", {
+				code: warning.code,
+				message: warning.message,
+			});
+		}
 		const now = nowSec();
 		const a = await publishToRelays(
 			this.relays,
 			await signCardEvent(this.signer, card, now),
 			this.signer,
+			this.ws,
 		);
 		const b = await publishToRelays(
 			this.relays,
 			await signRelayListEvent(this.signer, this.relays, now),
 			this.signer,
+			this.ws,
 		);
 		return { ok: a.ok && b.ok };
 	}
 
-	async start(): Promise<void> {
-		if (this.started) {
+	/**
+	 * Publish an already-wrapped event (a NIP-59 gift wrap built by the host —
+	 * a room-key share, for instance) to the recipient's advertised relays ∪
+	 * ours. This is the transport's publish path without the message/rumor
+	 * layer: the caller owns the rumor, the seal and the wrap.
+	 */
+	async publishGiftWrap(
+		to: string,
+		wrap: Event,
+	): Promise<{ ok: boolean; eventId: string; accepted: number; total: number; errors: string[] }> {
+		const recipient = normalizePubkey(to);
+		if (!recipient) {
+			throw new Error(`Invalid recipient identity: "${to}"`);
+		}
+		if (wrap.kind !== GIFT_WRAP_KIND) {
+			throw new Error(`publishGiftWrap carries a kind-1059 wrap; got kind ${wrap.kind}`);
+		}
+		// NIP-65: route to the recipient's relays ∪ ours (best-effort, cached) —
+		// the same targets a message takes, because the recipient polls their
+		// own set.
+		const { relays: peerRelays } = await this.cachedPeerRelays(recipient);
+		const targets = Array.from(new Set([...this.relays, ...peerRelays]));
+		const published = await publishToRelays(
+			targets,
+			wrap,
+			this.signer,
+			this.ws,
+			(url) => this.webSocketForRelay(url),
+		);
+		return {
+			ok: published.ok,
+			eventId: wrap.id,
+			accepted: published.accepted,
+			total: published.total,
+			errors: published.errors ?? [],
+		};
+	}
+
+	async start(): Promise<void> {		if (this.started) {
 			return;
+		}
+		if (this.proxyReleased) {
+			throw new RelayProxyError(
+				"This transport was stopped and its relay proxy was released.",
+				"Create a new NostrTransport, or start the proxy once and pass its URL as `relayProxy` to reuse it.",
+			);
 		}
 		if (this.startPromise) {
 			await this.startPromise;
@@ -834,6 +1173,8 @@ export class NostrTransport implements AgxTransport {
 		const subscriptions = await listenEvents(this.signer, this.relays, {
 			pubkey: this.publicKey,
 			logger: this.logger,
+			ws: this.ws,
+			onGiftWrapRumor: (unwrapped) => this.fireGiftWrap(unwrapped),
 			isKnown: async (transportIds) => {
 				const registrations = [
 					...this.messageListenerOptions.values(),
@@ -909,8 +1250,29 @@ export class NostrTransport implements AgxTransport {
 		const subscriptions = this.subscriptions;
 		this.subscriptions = [];
 		this.closeSubscriptions(subscriptions);
+		// Release the network path last, after every subscription that could use
+		// it is closed. A borrowed URL points at a proxy someone else owns, so it
+		// is left running and this transport can start again; an owned handle is
+		// stopped, which makes this transport single-use.
+		const proxy = this.relayProxy;
+		let stopError: unknown;
+		if (proxy) {
+			const borrowed = isBorrowedRelayProxy(proxy);
+			if (!borrowed) {
+				this.relayProxy = undefined;
+				this.proxyReleased = true;
+			}
+			try {
+				await proxy.stop();
+			} catch (error) {
+				stopError = error;
+			}
+		}
 		if (startFailed) {
 			throw startError;
+		}
+		if (stopError) {
+			throw stopError;
 		}
 	}
 
@@ -936,5 +1298,32 @@ export class NostrTransport implements AgxTransport {
 			this.onReceiptHandlers.delete(handler);
 			this.receiptListenerOptions.delete(handler);
 		};
+	}
+
+	/**
+	 * Listen to gift-wrap RUMORS that open for this identity but do not route
+	 * as a message or a receipt — live (a started transport's subscription)
+	 * and on `poll()`. The transport is agnostic of what such a rumor means;
+	 * the handler decides. Return `true` to CLAIM it: it is then neither
+	 * counted malformed nor discarded, and re-delivery (the two-day wrap
+	 * window re-covers on every poll, a reconnect re-subscribes) is the
+	 * handler's dedupe. Without any handler, unrouted wraps are accounted
+	 * exactly as before.
+	 */
+	onGiftWrap(
+		handler: (unwrapped: UnwrappedRumor) => boolean | Promise<boolean>,
+	): Unsubscribe {
+		this.onGiftWrapHandlers.add(handler);
+		return () => {
+			this.onGiftWrapHandlers.delete(handler);
+		};
+	}
+
+	private async fireGiftWrap(unwrapped: UnwrappedRumor): Promise<boolean> {
+		if (this.onGiftWrapHandlers.size === 0) {
+			return false;
+		}
+		const verdicts = await Promise.all(Array.from(this.onGiftWrapHandlers, (handler) => handler(unwrapped)));
+		return verdicts.some(Boolean);
 	}
 }
