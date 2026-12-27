@@ -1048,6 +1048,17 @@ export async function listenEvents(
 						});
 						return;
 					}
+					// The relay is untrusted, so re-enforce our `#p` filter, as pollInbox
+					// does. Dropped without onDiscarded, so it cannot mark an id as seen.
+					if (
+						!event.tags.some((t) => t[0] === "p" && t[1] === params.pubkey)
+					) {
+						log.debug?.("AGX: live gift wrap is not addressed to us", {
+							relay: url,
+							eventId: event.id,
+						});
+						return;
+					}
 					if (inFlight.has(event.id)) {
 						return;
 					}
