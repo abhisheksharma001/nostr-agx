@@ -15,9 +15,8 @@ import { type CliRun, agx, sandbox } from "../test/helpers.js";
 //
 // This pins only that narrow case. Whether agx should hide ANY long hex string
 // (a hex public key is legitimate in other errors) is an open question
-// (issue #57), so every error that is not an unknown-command / unknown-option
-// error quoting such a run (or, for `gateway` only, a "too many arguments"
-// error quoting one) must stay as it was.
+// (issue #57) was answered with "hide it" (NOS-1): every other parser error that
+// quotes such a run hides the typed words too.
 //
 // Assertions compare small summaries, never the printed text itself, so a
 // failing run cannot dump a key into a log.
@@ -134,14 +133,14 @@ describe("a hex secret key typed after `gateway` (a command with its own action 
 		expect(run.stderr).toBe("error: too many arguments for 'gateway'. Expected 0 arguments but got 1: foo.\n");
 	});
 
-	it("leaves `gateway key new <hex>` as it was: a zero-argument subcommand is left for issue #57", async () => {
+	it("hides the typed words of `gateway key new <hex>` (issue #57, NOS-1)", async () => {
 		const run = await agx("gateway", "key", "new", SECRET);
-		const was = `error: too many arguments for 'new'. Expected 0 arguments but got 1: ${SECRET}.\n`;
+		const hidden = "error: too many arguments for 'new'. Expected 0 arguments but got 1: the words may contain a secret key and are not shown.\n";
 		expect({
 			code: run.code,
 			stdout: run.stdout,
-			stderr: run.stderr === was ? "(unchanged, shows the typed word)" : "(something else)",
-		}).toEqual({ code: 1, stdout: "", stderr: "(unchanged, shows the typed word)" });
+			stderr: run.stderr === hidden ? "(typed words hidden)" : "(something else)",
+		}).toEqual({ code: 1, stdout: "", stderr: "(typed words hidden)" });
 	});
 });
 
@@ -236,21 +235,21 @@ describe("how long a hex run has to be to count as a key", () => {
 });
 
 describe("every other parser error is unchanged", () => {
-	it("still shows a hex public key in 'too many arguments' (peer plus an unquoted message)", async () => {
+	it("hides a hex public key in 'too many arguments' (peer plus an unquoted message): it cannot be told from a secret key", async () => {
 		const run = await agx("send", PEER, "hello", "world");
 		expect(run.code).toBe(1);
 		expect(run.stdout).toBe("");
 		expect(run.stderr).toBe(
-			`error: too many arguments for 'send'. Expected 2 arguments but got 3: ${PEER}, hello, world.\n`,
+			"error: too many arguments for 'send'. Expected 2 arguments but got 3: the words may contain a secret key and are not shown.\n",
 		);
 	});
 
-	it("still shows a hex public key in 'too many arguments' of an identity subcommand, in --json mode too", async () => {
+	it("hides a hex public key in 'too many arguments' of an identity subcommand, in --json mode too", async () => {
 		const run = await agx("--json", "identity", "show", PEER);
 		expect(run.code).toBe(1);
 		expect(run.stdout).toBe("");
 		expect(run.stderr).toBe(
-			`error: too many arguments for 'show'. Expected 0 arguments but got 1: ${PEER}.\n`,
+			"error: too many arguments for 'show'. Expected 0 arguments but got 1: the words may contain a secret key and are not shown.\n",
 		);
 	});
 
@@ -258,7 +257,7 @@ describe("every other parser error is unchanged", () => {
 		const run = await agx("send", "error: unknown command '", PEER, "extra");
 		expect(run.code).toBe(1);
 		expect(run.stderr).toBe(
-			`error: too many arguments for 'send'. Expected 2 arguments but got 3: error: unknown command ', ${PEER}, extra.\n`,
+			"error: too many arguments for 'send'. Expected 2 arguments but got 3: the words may contain a secret key and are not shown.\n",
 		);
 	});
 
