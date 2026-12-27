@@ -1297,7 +1297,8 @@ describe("B-144: a card that lists hybrid is a card sighting even when a newer m
 	});
 
 	it("does not save an older card as a sighting when it lists only nip44, or hybrid with no key", { timeout: 30_000 }, async () => {
-		for (const card of [legacyCard(1_000), { ...hybridCard(1_000), mlKem768PublicKey: null }]) {
+		const keyedNip44Only: View = { schemes: ["nip44"], mlKem768PublicKey: peerKem.publicKey, createdAt: 1_000 };
+		for (const card of [legacyCard(1_000), keyedNip44Only, { ...hybridCard(1_000), mlKem768PublicKey: null }]) {
 			__resetHybridSeenForTests();
 			nextWindow();
 			const secret = generateSecretKey();
