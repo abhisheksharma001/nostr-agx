@@ -72,7 +72,7 @@ const CLOCK_SKEW_SEC = 120;
  * (a far-past or far-future claim) would reorder history or break the date, so the
  * transport time is used.
  */
-function messageTime(msg: AgxIncomingMessage, now: Date): string {
+function messageTime(msg: Pick<AgxIncomingMessage, "createdAt" | "sentAt">, now: Date): string {
 	const claimed = msg.sentAt;
 	const nowSec = Math.floor(now.getTime() / 1000);
 	const plausible =
@@ -152,7 +152,7 @@ export function createCollector(options: {
 				from,
 				ref,
 				status: receipt.receipt.status,
-				at: isoFromSeconds(receipt.createdAt, now()),
+				at: messageTime(receipt, now()),
 			});
 			return true;
 		},
