@@ -619,11 +619,14 @@ describe("the environment", () => {
 	});
 
 	it.each([
-		["a secret key", NSEC, KEY_TEXT("The environment variable AGX_PROFILE")],
 		["64 hex digits", STRANGER_HEX, HEX_TEXT("The environment variable AGX_PROFILE")],
 		["the own key as 64 hex digits", OWN_HEX, HEX_TEXT("The environment variable AGX_PROFILE")],
 	])("still refuses %s in AGX_PROFILE when --profile names the profile: a key does not sit in the environment", async (_name, value, message) => {
 		expect(await refusal(scratch(named, { AGX_PROFILE: value })(["--profile", "work", "go", "x"]))).toEqual({ message, exitCode: 2 });
+	});
+
+	it("lets a key shape in AGX_PROFILE through when --profile names the profile: the value is never used, sent or printed", async () => {
+		expect(await refusal(scratch(named, { AGX_PROFILE: NSEC })(["--profile", "work", "go", "x"]))).toBeNull();
 	});
 
 	it("still refuses AGX_PROFILE when no --profile is typed, and still refuses the flag itself", async () => {

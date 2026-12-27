@@ -135,6 +135,9 @@ function checkValue(label: string, value: string, rule: SlotRule, own: () => str
 	const policy = rule.policy ?? "refuse";
 	const reason = policy === "allow" ? null : whatIsWrong(value, rule, own);
 	if (reason !== null) {
+		if (policy === "refuse") {
+			rule.existing?.(value);
+		}
 		refuseOrWarn(label, reason, policy);
 	}
 	if (rule.profileName && !isValidProfileName(value) && !isStoredProfileName(value)) {
@@ -171,7 +174,8 @@ export function checkInputs(action: Command, options: InputCheckOptions = {}): v
 		const rule = ruleOf(spec, {});
 		// A profile name typed with --profile wins over the variable, so it is never used as a name: only the name rule is skipped.
 		const used = rule.profileName && typeof profileFlag === "string" ? { ...rule, profileName: false } : rule;
-		if (value !== undefined) {
+		const ignored = rule.keyIgnoredWithProfileFlag && typeof profileFlag === "string" && value !== undefined && holdsSecretKey(value);
+		if (value !== undefined && !ignored) {
 			checkValue(`The environment variable ${name}`, value, used, ownKey);
 		}
 	}
