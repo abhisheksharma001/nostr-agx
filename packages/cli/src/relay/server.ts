@@ -282,6 +282,8 @@ function refusedFilters(filters: unknown[]): string | null {
 	return null;
 }
 
+const EVENT_FIELDS = new Set(["id", "pubkey", "created_at", "kind", "tags", "content", "sig"]);
+
 interface RelaySubscription {
 	socket: WebSocket;
 	id: string;
@@ -359,7 +361,12 @@ function attach(
 					socket.send(JSON.stringify(["OK", rawId, false, "invalid: bad event signature"]));
 					return;
 				}
-				const ev = rawEvent as RelayEvent;
+				// Only the NIP-01 fields are kept. The signature covers nothing else, and an extra
+				// field nested deep enough overflows the stack when the event is sent back out.
+				// Filtered, not rebuilt, so the fields keep the order the publisher sent.
+				const ev = Object.fromEntries(
+					Object.entries(rawEvent as RelayEvent).filter(([field]) => EVENT_FIELDS.has(field)),
+				) as unknown as RelayEvent;
 				const result = storeEvent(store, ev);
 				if (!result.accepted) {
 					socket.send(JSON.stringify(["OK", ev.id, result.ok, result.reason]));

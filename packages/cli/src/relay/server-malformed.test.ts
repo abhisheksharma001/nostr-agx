@@ -63,6 +63,28 @@ describe("relay: malformed frames", () => {
 		expect((await ask(await connect(relay.port), publish("after")))[2]).toBe(true);
 	});
 
+	it("drops a field NIP-01 does not have, which could be too deep to send back out", async () => {
+		const { relay, socket } = await seeded();
+		const frame = publish("carries more");
+		const sent = JSON.parse(frame)[1] as { id: string };
+		// Outside the signature, so the event still verifies.
+		expect((await ask(socket, frame.replace(/}]$/, `,"x":${deep}}]`)))[2]).toBe(true);
+		const reader = await connect(relay.port);
+		expect(await ask(reader, `["REQ","s",{"ids":["${sent.id}"]}]`)).toEqual(["EVENT", "s", sent]);
+	});
+
+	it("sends a live subscriber only the NIP-01 fields", async () => {
+		const { relay, socket } = await seeded();
+		const listener = await connect(relay.port);
+		await ask(listener, '["REQ","live",{"since":1800000000}]');
+		const frame = JSON.stringify(["EVENT", finalizeEvent({ kind: 1059, created_at: 1_900_000_000, tags: [], content: "" }, secretKey)]);
+		const delivered = new Promise<unknown[]>((resolve) => {
+			listener.once("message", (data: RawData) => resolve(JSON.parse(data.toString()) as unknown[]));
+		});
+		await ask(socket, frame.replace(/}]$/, `,"x":${deep}}]`));
+		expect(await delivered).toEqual(["EVENT", "live", JSON.parse(frame)[1]]);
+	});
+
 	it.each([
 		["REQ with a deeply nested id", `["REQ",${deep},{}]`],
 		["CLOSE with a deeply nested id", `["CLOSE",${deep}]`],
