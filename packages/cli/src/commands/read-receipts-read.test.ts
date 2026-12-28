@@ -3,7 +3,7 @@
  * relay. Alice marks a thread read; nothing is sent then. Her next connected
  * run sends the queued receipt, once.
  */
-import { TASK_CONTENT_TYPE } from "@nostr-agx/core";
+import { encodeTaskEnvelope, TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import { NostrTransport } from "@nostr-agx/nostr";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { effectiveProfile } from "../lib/config.js";
@@ -415,6 +415,78 @@ describe("the queue gives up, stays small and never holds up the poll", () => {
 		const publish = vi.fn(() => new Promise<never>(() => {}));
 		await send(store, publish);
 		expect(publish).toHaveBeenCalledTimes(1);
-		expect(stillOwed().sort()).toEqual(["one", "two"]);
+		// "one" is still in flight, so only "two" waits in the queue.
+		expect(stillOwed()).toEqual(["two"]);
+	});
+});
+
+describe("a slow send is not a failed send", () => {
+	/** A run like the lock holder's: it takes what a late send queued. */
+	async function run(publishReceipt: () => Promise<{ ok: boolean }>): Promise<void> {
+		await sendOwedReadReceipts({
+			profileName: "alice",
+			store: new MessageStore(profileDir("alice"), undefined, { claimSpool: true }),
+			transport: { publishReceipt: publishReceipt as never },
+			allowed: new Set([toHexPubkey(npub.bob!, "peer")]),
+		});
+	}
+
+	/** Answers after the 2 s budget of one run. */
+	const slow = (ok: boolean) =>
+		vi.fn(() => new Promise<{ ok: boolean }>((resolve) => setTimeout(resolve, 3_000, { ok })));
+
+	async function owe(): Promise<void> {
+		await setting("on");
+		const store = new MessageStore(profileDir("alice"));
+		store.oweReadReceipt({ id: "one", peer: npub.bob!, contextId: "thread", readAt: new Date().toISOString() });
+		store.flush();
+	}
+
+	const late = () => new Promise((resolve) => setTimeout(resolve, 2_000));
+	const stillOwed = () => new MessageStore(profileDir("alice")).owedReadReceipts().map((owed) => owed.id);
+
+	it("is sent once when it works in the end", async () => {
+		await owe();
+		const publish = slow(true);
+		await run(publish);
+		await run(publish);
+		await late();
+		await run(publish);
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(stillOwed()).toEqual([]);
+	});
+
+	it("is tried again only once it has really failed", async () => {
+		await owe();
+		const publish = slow(false);
+		await run(publish);
+		await run(publish);
+		expect(publish).toHaveBeenCalledTimes(1);
+		await late();
+		expect(stillOwed()).toEqual(["one"]);
+		await run(publish);
+		expect(publish).toHaveBeenCalledTimes(2);
+		await late();
+	});
+});
+
+describe("a task message stored before it was labelled", () => {
+	it("gets no read receipt", async () => {
+		await setting("on");
+		const transport = await createTransport(effectiveProfile("bob"), loadIdentity("bob"), makeLogger(false), {
+			profileName: "bob",
+		});
+		// No task content type, so no label: what an older version left behind.
+		await transport.publishMessage(loadIdentity("alice").publicKey, {
+			text: encodeTaskEnvelope({ t: "cancel", taskId: "old" }),
+			contextId: "old-task",
+		});
+		await transport.stop();
+		await runs["agx inbox"]!(spyPublish());
+		const spy = spyPublish();
+		await markRead("old-task");
+		expect(inbound()[0]!.readAt).not.toBeNull();
+		await runs["agx inbox"]!(spy);
+		expect(reads(spy)).toEqual([]);
 	});
 });
