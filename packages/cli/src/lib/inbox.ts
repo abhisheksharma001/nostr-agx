@@ -5,7 +5,7 @@ import { effectiveProfile } from "./config.js";
 import { neutralizeControls } from "./inbound-lines.js";
 import { shortNpub } from "./output.js";
 import { toDisplayNpub, toHexPubkey } from "./peer.js";
-import type { MessageStore } from "./store/message-store.js";
+import type { MessageStore, OwedReadReceipt } from "./store/message-store.js";
 import type { HoldResult, StoredMessage } from "./store/types.js";
 import { renderMessageLines } from "./threads.js";
 
@@ -128,11 +128,14 @@ const MAX_RECEIPT_ATTEMPTS = 3;
 /** Longest one call spends sending, so a relay that does not answer cannot hold up the poll. */
 const RECEIPT_SEND_BUDGET_MS = 2_000;
 
-/** Whether `publish` succeeded within `ms`. A late result is ignored: a repeat receipt does no harm. */
-async function publishedWithin(publish: () => Promise<{ ok: boolean }>, ms: number): Promise<boolean> {
+/**
+ * Starts `publish` and waits at most `ms` for it. `ok` is undefined when it is
+ * still running; `sent` settles with how it ended.
+ */
+async function publishWithin(publish: () => Promise<{ ok: boolean }>, ms: number) {
 	let timer: NodeJS.Timeout | undefined;
-	const timedOut = new Promise<boolean>((resolve) => {
-		timer = setTimeout(resolve, ms, false);
+	const timedOut = new Promise<undefined>((resolve) => {
+		timer = setTimeout(resolve, ms, undefined);
 	});
 	const sent = Promise.resolve()
 		.then(publish)
@@ -141,7 +144,7 @@ async function publishedWithin(publish: () => Promise<{ ok: boolean }>, ms: numb
 			() => false,
 		);
 	try {
-		return await Promise.race([sent, timedOut]);
+		return { ok: await Promise.race([sent, timedOut]), sent };
 	} finally {
 		clearTimeout(timer);
 	}
@@ -154,9 +157,10 @@ async function publishedWithin(publish: () => Promise<{ ok: boolean }>, ms: numb
  * dropped for good.
  *
  * Each entry leaves the queue, on disk, before it is published, so a crash loses
- * a receipt rather than sending it twice. A publish that fails or is too slow
- * puts it back, until {@link MAX_RECEIPT_ATTEMPTS}. A peer that will not parse
- * is dropped at once. What the time budget does not reach stays for the next run.
+ * a receipt rather than sending it twice. A publish that fails puts it back,
+ * until {@link MAX_RECEIPT_ATTEMPTS}; a slow one finishes in the background and
+ * counts only if it then fails. A peer that will not parse is dropped at once.
+ * What the time budget does not reach stays for the next run.
  */
 export async function sendOwedReadReceipts(options: {
 	profileName: string;
@@ -199,7 +203,7 @@ export async function sendOwedReadReceipts(options: {
 		if (!allowed.has(to)) {
 			continue;
 		}
-		const published = await publishedWithin(
+		const { ok, sent } = await publishWithin(
 			() =>
 				transport.publishReceipt(to, {
 					refEventId: owed.id,
@@ -209,16 +213,33 @@ export async function sendOwedReadReceipts(options: {
 				}),
 			deadline - Date.now(),
 		);
-		if (published) {
-			continue;
+		/** After a send that really failed: back in the queue, or given up. */
+		const retry = (requeue: (next: OwedReadReceipt) => void) => {
+			const attempts = (owed.attempts ?? 0) + 1;
+			if (attempts >= MAX_RECEIPT_ATTEMPTS) {
+				logger?.debug?.(`read receipt for ${owed.id} dropped after ${attempts} failed sends`);
+				return;
+			}
+			requeue({ ...owed, attempts });
+		};
+		if (ok === false) {
+			retry((next) => {
+				store.oweReadReceipt(next);
+				store.flush();
+			});
+		} else if (ok === undefined) {
+			// Still running, and out of the queue until it ends, so never sent twice at once.
+			void sent.then((late) => {
+				if (late) {
+					return;
+				}
+				try {
+					retry((next) => store.requeueReadReceipt(next));
+				} catch {
+					// The receipt is lost; nothing else depends on it.
+				}
+			});
 		}
-		const attempts = (owed.attempts ?? 0) + 1;
-		if (attempts >= MAX_RECEIPT_ATTEMPTS) {
-			logger?.debug?.(`read receipt for ${owed.id} dropped after ${attempts} failed sends`);
-			continue;
-		}
-		store.oweReadReceipt({ ...owed, attempts });
-		store.flush();
 	}
 }
 

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { parseTaskEnvelope } from "@nostr-agx/core";
 import { z } from "zod";
 import { isSafeId, neutralizeBodyControls, neutralizeControls } from "../inbound-lines.js";
 import { ensureDir, writePrivateText } from "../paths.js";
@@ -107,6 +108,7 @@ const spoolOpSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("outbound"), message: outboundSchema }),
 	z.object({ kind: z.literal("decision"), action: z.enum(["allow", "ignore", "block"]), npub: z.string() }),
 	z.object({ kind: z.literal("read"), contextId: z.string(), receipt: z.boolean().optional() }),
+	z.object({ kind: z.literal("owe"), owed: owedSchema }),
 ]);
 
 export type SpoolOp = z.infer<typeof spoolOpSchema>;
@@ -327,6 +329,8 @@ export class MessageStore {
 			this.addOutbound(op.message);
 		} else if (op.kind === "read") {
 			this.markRead({ contextId: op.contextId }, { oweReceipt: op.receipt === true });
+		} else if (op.kind === "owe") {
+			this.oweReadReceipt(op.owed);
 		} else if (op.action === "allow") {
 			this.releaseHeld(op.npub);
 		} else {
@@ -561,7 +565,9 @@ export class MessageStore {
 			if (hit && m.readAt === null) {
 				m.readAt = stamp;
 				changed += 1;
-				if (options.oweReceipt === true && m.direction === "in" && m.contextId !== null && !this.taskIds.has(m.id)) {
+				// The text check covers task messages stored before they were labelled.
+				const isTask = this.taskIds.has(m.id) || parseTaskEnvelope(m.text) !== null;
+				if (options.oweReceipt === true && m.direction === "in" && m.contextId !== null && !isTask) {
 					this.oweReadReceipt({ id: m.id, peer: m.peer, contextId: m.contextId, readAt: stamp });
 				}
 			}
@@ -586,6 +592,12 @@ export class MessageStore {
 			this.owed.delete(id);
 		}
 		this.owedDirty = true;
+	}
+
+	/** Put one back from a send that failed late, when this store may no longer
+	 * hold the lock: queued like any other command's change. */
+	requeueReadReceipt(owed: OwedReadReceipt): void {
+		MessageStore.spool(this.dir, { kind: "owe", owed });
 	}
 
 	owedReadReceipts(): OwedReadReceipt[] {
