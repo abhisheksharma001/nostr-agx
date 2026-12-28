@@ -246,7 +246,7 @@ export interface RunningRelay {
 /** Largest frame accepted, twice the 64 KiB an AGX event may be. `ws` allows 100 MiB by default. */
 const MAX_FRAME_BYTES = 128 * 1024;
 
-/** Caps that keep one client from stalling the relay or filling its memory. */
+/** Caps on how much one REQ, one connection and the store may hold. They bound counts, not bytes or work. */
 const MAX_FILTERS = 10;
 const MAX_FILTER_KEYS = 32;
 const MAX_FILTER_VALUES = 256;
