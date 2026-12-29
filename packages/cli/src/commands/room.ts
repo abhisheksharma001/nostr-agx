@@ -20,7 +20,7 @@ import { connectRoomRelay, refuseOwnRoomKeys, resolveRoomRelayUrl, resolveRoomSo
 import { emitStdoutJson, info, isJsonMode, json, kv, notice, say, table, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { effectiveProfile } from "../lib/config.js";
-import { refuseOwnRoomKey, refuseOwnSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { isOwnRoomKey, refuseOwnRoomKey, refuseOwnSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { rememberSecret } from "../lib/secrets.js";
 import { readStdin } from "../lib/stdin.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
@@ -776,9 +776,17 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 		const refused: { from: string; reason: string }[] = [];
 		for (const event of events) {
 			// One throwaway decrypt per wrap; a non-share wrap is simply not ours.
-			const result = await receiveKeyShare({ signer: identity.signer, event, allowlist });
+			let result = await receiveKeyShare({ signer: identity.signer, event, allowlist });
 			if (result === null) {
 				continue;
+			}
+			// The key of a sender off the allowlist is not read above. Read it all the same: one holding this
+			// profile's own secret key must be said, and ingestKeyShare says it and drops the share.
+			if (result.kind === "refused" && result.from !== null && !allowlist.includes(result.from)) {
+				const read = await receiveKeyShare({ signer: identity.signer, event, allowlist: [result.from] });
+				if (read?.kind === "received" && isOwnRoomKey(encodeRoomKey(read.key), profileName)) {
+					result = read;
+				}
 			}
 			if (result.kind === "refused") {
 				seen.record(event.id);
