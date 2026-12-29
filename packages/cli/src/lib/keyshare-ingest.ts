@@ -1,5 +1,8 @@
+import { type GiftWrapSource, openKeyShareRumor } from "@nostr-agx/buzz";
 import { effectiveProfile, updateProfile } from "./config.js";
+import { notice } from "./output.js";
 import { profileDir } from "./paths.js";
+import { isOwnRoomKey, toDisplayNpub } from "./peer.js";
 import { rememberSecret } from "./secrets.js";
 import { RoomStore } from "./store/room-store.js";
 import { KeyShareSeenStore } from "./store/keyshare-seen-store.js";
@@ -54,6 +57,31 @@ export interface KeyShareIngestOptions {
 	seen: KeyShareSeenStore;
 }
 
+/** Someone sent this profile its own secret key, so they hold it. Goes to stderr, with `--json` too. */
+function warnIdentityExposed(from: string): void {
+	notice(
+		`YOUR IDENTITY KEY IS EXPOSED. ${toDisplayNpub(from)} sent this profile's own secret key as a room key. It was not stored. Whoever holds it can sign as you and read your messages. Replace your identity (agx identity new --profile <new-name>) and give your peers the new npub.`,
+	);
+}
+
+/**
+ * `source` without the shares that carry this profile's own secret key. A live room client arms a key as soon as
+ * it sees one, so such a share must never reach it.
+ */
+export function withoutOwnKeyShares(source: GiftWrapSource, profileName: string): GiftWrapSource {
+	return {
+		onGiftWrap: (handler) =>
+			source.onGiftWrap((unwrapped) => {
+				const share = openKeyShareRumor(unwrapped);
+				if (share && isOwnRoomKey(share.key, profileName)) {
+					warnIdentityExposed(share.from);
+					return true; // Claimed: decided on, and never armed or stored.
+				}
+				return handler(unwrapped);
+			}),
+	};
+}
+
 /** Ingest one share. `keyringChanged` is true when the profile's `roomKeys`
  * gained a NEW key for `room` — the caller uses that to re-arm live room
  * clients. */
@@ -69,6 +97,11 @@ export function ingestKeyShare(share: KeyShareIngest, options: KeyShareIngestOpt
 		options.seen.record(share.wrapId);
 		return { accepted: "refused", room: share.room, reason };
 	};
+	// Before the other checks, so that no other reason to drop the share hides the warning.
+	if (isOwnRoomKey(share.key, options.profileName)) {
+		warnIdentityExposed(share.from);
+		return drop("the share carried this profile's own secret key: your identity is exposed, replace it — dropped, never stored");
+	}
 	if (!options.allowlist.includes(share.from)) {
 		return drop(
 			`key share from a peer not on this profile's allowlist (${share.from.slice(0, 8)}…) — dropped, never stored`,

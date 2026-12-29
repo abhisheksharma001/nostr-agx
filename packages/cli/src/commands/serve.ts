@@ -39,7 +39,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
+import { loadRoomCa, refuseOwnRoomKeys, resolveRoomCipher, resolveRoomEvents, resolveRoomKeyEntries, resolveRoomKeyText, resolveRoomRelayUrl, resolveVerifiedRoomAttestation } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -57,7 +57,7 @@ import {
 	SPAWN_LIFELINE_ENV,
 } from "../lib/spawn-provider.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
-import { ingestKeyShare, newSeenStore } from "../lib/keyshare-ingest.js";
+import { ingestKeyShare, newSeenStore, withoutOwnKeyShares } from "../lib/keyshare-ingest.js";
 import { resolveCapabilityPeer } from "../lib/dispatch.js";
 
 /** This CLI's entry, for spawned sub-agents (a copy of THIS binary serves).
@@ -273,6 +273,8 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		// Relay-only commands do not require readable API credentials.
 	}
 	const identity = loadIdentity(profileName);
+	// Before anything starts: these keys seal the rooms, and are handed to spawned agents.
+	refuseOwnRoomKeys(profileName, profile, options.roomKey);
 	// `--room-sealed-only` has nothing to act on without a room key: every room
 	// message arrives UNSEALED and the plaintext lines would be run as prompts,
 	// which is exactly what the flag is there to refuse. Fail the run instead.
@@ -431,7 +433,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			return recorded === undefined || recorded === from;
 		};
 		return {
-			source: transport,
+			source: withoutOwnKeyShares(transport, profileName),
 			allowlist: shareAllowlist,
 			canReceive,
 			room,

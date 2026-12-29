@@ -1,3 +1,4 @@
+import { decodeRoomKey, encodeRoomKey } from "@nostr-agx/buzz";
 import { normalizePubkey, toNpub } from "@nostr-agx/nostr";
 import { usageError } from "./errors.js";
 import { loadIdentityFile } from "./identity.js";
@@ -47,6 +48,33 @@ export function refuseOwnSecretKey(input: string, profileName: string, label = "
 	if (isOwnSecretKey(input, profileName)) {
 		throw usageError(
 			`The ${label} you gave is this profile's own secret key, not a public one, so it is not shown here. Expected the npub1… or 64-character hex pubkey of another agent.`,
+		);
+	}
+}
+
+/**
+ * True when `keyText` is this profile's own secret key, written in any way a room key can be: hex in either case,
+ * base64 or base64url. Text that is no room key at all is false; whoever reads the key says so in its own words.
+ */
+export function isOwnRoomKey(keyText: string, profileName: string): boolean {
+	let bytes: Uint8Array;
+	try {
+		bytes = decodeRoomKey(keyText);
+	} catch {
+		return false;
+	}
+	return isOwnSecretKey(encodeRoomKey(bytes), profileName);
+}
+
+/**
+ * Refuse this profile's own secret key as a room key, without showing it. Every member of a room holds its key,
+ * so a member given this one could sign as this profile and read its messages. An unset value passes.
+ */
+export function refuseOwnRoomKey(keyText: string | null | undefined, profileName: string, source: string): void {
+	if (typeof keyText === "string" && isOwnRoomKey(keyText, profileName)) {
+		throw usageError(
+			`The room key from ${source} is this profile's own secret key, not a room key, so it is not used or shown here. A room key must be a fresh key from "agx room keygen", never your identity key.`,
+			"Make a room key: agx room keygen\n  If this one is already stored: agx config set roomKey null, or agx room forget <roomId>\n  If it was ever shared with a room, replace your identity: agx identity new --profile <new-name>",
 		);
 	}
 }

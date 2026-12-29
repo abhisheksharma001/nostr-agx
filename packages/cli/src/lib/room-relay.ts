@@ -6,7 +6,7 @@ import { type Profile, effectiveProfile } from "./config.js";
 import { configError } from "./errors.js";
 import type { RoomEvents } from "./room-reporter.js";
 import { rememberSecret } from "./secrets.js";
-import { toHexPubkey } from "./peer.js";
+import { refuseOwnRoomKey, toHexPubkey } from "./peer.js";
 import { warn } from "./output.js";
 import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "./transport.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
@@ -133,6 +133,16 @@ export function resolveRoomKeyEntries(flag: string | undefined, profile: Profile
 		entries[room] = single;
 	}
 	return entries;
+}
+
+/** Refuse when a room key a command could load is this profile's own secret key. */
+export function refuseOwnRoomKeys(profileName: string, profile: Profile, flag?: string): void {
+	refuseOwnRoomKey(flag, profileName, "--room-key");
+	refuseOwnRoomKey(process.env.AGX_ROOM_KEY, profileName, "AGX_ROOM_KEY");
+	refuseOwnRoomKey(profile.roomKey, profileName, "the profile's roomKey");
+	for (const [room, value] of Object.entries(profile.roomKeys ?? {})) {
+		refuseOwnRoomKey(value, profileName, `the profile's roomKeys entry for room ${room.slice(0, 8)}`);
+	}
 }
 
 /**
@@ -330,6 +340,7 @@ export async function connectRoomRelay(
 	},
 ): Promise<{ client: BuzzClient; relayUrl: string }> {
 	const profile = effectiveProfile(profileName);
+	refuseOwnRoomKeys(profileName, profile, options?.key);
 	const relayUrl = resolveRoomRelayUrl(options?.relay, profile);
 	const agentPubkey = await signer.getPublicKey();
 	// An attestation that does not belong to THIS profile's key is a config

@@ -41,6 +41,7 @@ import {
 	say,
 } from "../lib/output.js";
 import { configPath, credentialsPath } from "../lib/paths.js";
+import { refuseOwnRoomKey } from "../lib/peer.js";
 import { runtime } from "../lib/runtime.js";
 import {
 	isWellFormedApiKey,
@@ -289,6 +290,10 @@ export async function configSetCommand(
 		);
 	}
 	const patch = coerceSettableValue(settable, raw);
+	// Room keys go to every member of a room, so this profile's own secret key is never stored as one.
+	for (const roomKey of [patch.roomKey, ...Object.values(patch.roomKeys ?? {}), ...Object.values(patch.roomKeysRetired ?? {}).flat()]) {
+		refuseOwnRoomKey(roomKey, profileName, `config set ${settable}`);
+	}
 	if (settable === "roomAttestation" && patch.roomAttestation) {
 		// Shape alone says nothing: an attestation minted for another profile's
 		// key (or pasted with a typo) is well-formed AND useless. The client can
