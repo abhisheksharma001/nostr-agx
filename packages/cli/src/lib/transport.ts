@@ -1,11 +1,12 @@
 import { format } from "node:util";
-import type { AgxLogger } from "@nostr-agx/core";
+import { type AgxLogger, TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import { NostrTransport } from "@nostr-agx/nostr";
 import WebSocket, { type ClientOptions } from "ws";
 import type { Profile } from "./config.js";
 import { configError } from "./errors.js";
 import type { Identity } from "./identity.js";
 import { errLine } from "./output.js";
+import { scrubbedJson } from "./scrub.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
 
 /** How long a relay may take to accept the WebSocket upgrade. */
@@ -30,6 +31,37 @@ export function withHandshakeTimeout(timeoutMs: number) {
 			super(address, protocols, { ...options, handshakeTimeout: timeoutMs });
 		}
 	};
+}
+
+/** `text` parsed, when it is a task result envelope. Not checked against the schema, so a
+ * result the schema would refuse is still scrubbed. */
+function taskResult(text: string): unknown {
+	try {
+		const envelope = JSON.parse(text) as { t?: unknown } | null;
+		return envelope?.t === "res" ? envelope : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A task result goes to the peer that asked for it, so a secret key in it is replaced before
+ * it is sealed and sent, as in every body the gateway answers with (`gateway/http.ts`). Done
+ * here, once: `agx gateway` and `agx serve` send every result through this transport,
+ * whatever produced it. A result with no key in it goes out byte for byte.
+ */
+function scrubTaskResults(transport: NostrTransport): NostrTransport {
+	// `async`, so that anything thrown here is a rejection, as from the method itself.
+	transport.publishMessage = async (to, message) => {
+		const result = message.contentType === TASK_CONTENT_TYPE ? taskResult(message.text) : undefined;
+		// Looked up at each call, so a test's spy on the class method still sees it.
+		return NostrTransport.prototype.publishMessage.call(
+			transport,
+			to,
+			result === undefined ? message : { ...message, text: scrubbedJson(result) },
+		);
+	};
+	return transport;
 }
 
 /**
@@ -76,7 +108,7 @@ export function createTransport(
 		ws: withHandshakeTimeout(HANDSHAKE_TIMEOUT_MS),
 		logger,
 		relayProxy,
-	});
+	}).then(scrubTaskResults);
 }
 
 /** A logger that only speaks when asked. The transport warns on undecryptable
