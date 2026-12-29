@@ -322,8 +322,8 @@ export const VECTORS: Vector[] = [
 		direct: {
 			na: "unwrapRumor does not count proof of work; the pool and transport do",
 		},
-		poll: { gap: "no receiver proof-of-work floor until S-N12-1 merges" },
-		listen: { gap: "no receiver proof-of-work floor until S-N12-1 merges" },
+		poll: "discard",
+		listen: "discard",
 	},
 	{
 		name: "S1 wrap is older than the poll cursor",
