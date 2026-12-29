@@ -138,7 +138,7 @@ describe("agx identity import, when another run creates the identity after the l
 	function assertRefused(run: { code: number; stdout: string; stderr: string }): void {
 		expect(run.code).toBe(EXIT.config);
 		expect(plain(run.stderr)).toContain(ALREADY);
-		expect(plain(run.stderr)).toContain("agx identity import <nsec> --profile imported");
+		expect(plain(run.stderr)).toContain("agx identity import --stdin --profile imported");
 		expect(run.stdout).toBe("");
 		for (const out of [run.stdout, run.stderr]) {
 			expect(out.includes(incoming.secretKeyHex)).toBe(false);
@@ -357,7 +357,7 @@ describe("agx identity new and import, on a file system that cannot make hard li
 		expect(run.code).toBe(EXIT.config);
 		expect(shown).toContain("hard links");
 		expect(shown).toContain("AGX_HOME");
-		expect(shown).toContain("agx identity import <nsec> --force");
+		expect(shown).toContain("agx identity import --stdin --force");
 		expect(shown).not.toContain(".tmp");
 		for (const out of [run.stdout, run.stderr]) {
 			expect(out.includes(incoming.secretKeyHex)).toBe(false);
