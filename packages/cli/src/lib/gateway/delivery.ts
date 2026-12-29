@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { runtime } from "../runtime.js";
+import { scrubbedJson } from "../scrub.js";
 import { AGX_CLI_VERSION } from "../version.js";
 import type { Subscription } from "./subscriptions.js";
 
@@ -16,6 +17,9 @@ import type { Subscription } from "./subscriptions.js";
  *
  * Redirects are not followed: a signed task, with its payload, goes only to the
  * URL the subscription names.
+ *
+ * A secret key in an event is replaced by `[redacted]` before it is signed (see
+ * `../scrub.ts`), so the signature covers exactly the bytes the webhook gets.
  */
 
 export const SIGNATURE_HEADER = "x-agx-signature";
@@ -100,7 +104,9 @@ export async function deliver(
 	eventId: string,
 	timeoutMs: number,
 ): Promise<DeliveryOutcome> {
-	const body = JSON.stringify(event);
+	// A secret key in the event is replaced before it is signed and sent, as in every body the
+	// gateway answers with (`http.ts`): the webhook is one more place a key must not reach.
+	const body = scrubbedJson(event);
 	const timestamp = Math.floor(runtime().now() / 1000);
 	const signal = AbortSignal.timeout(timeoutMs);
 	let answer: { status: number; text: string };
