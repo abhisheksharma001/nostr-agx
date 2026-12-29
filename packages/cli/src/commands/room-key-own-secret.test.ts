@@ -296,11 +296,15 @@ describe("room receive of a share that carries this profile's own secret key", (
 	afterEach(tearDown);
 
 	it.each([
-		["from the room's key admin", async () => OTHER_ROOM],
-		["from an allowed peer who is not the room's admin", async () => createRoom("default", friend.npub)],
-	])("is dropped with a loud warning, %s", async (_who, room) => {
+		["from the room's key admin", async () => OTHER_ROOM, true],
+		["from an allowed peer who is not the room's admin", async () => createRoom("default", friend.npub), true],
+		["from a sender who is not on the allowlist", async () => OTHER_ROOM, false],
+	])("is dropped with a loud warning, %s", async (_who, room, allowed) => {
 		const roomForShare = await room();
 		const sender = newSender();
+		if (!allowed) {
+			updateProfile("default", { allow: [] });
+		}
 		await shareToMe(sender, roomForShare, mine.secretKeyHex);
 
 		const run = await agx("--json", "room", "receive");
