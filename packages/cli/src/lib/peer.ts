@@ -74,7 +74,7 @@ export function refuseOwnRoomKey(keyText: string | null | undefined, profileName
 	if (typeof keyText === "string" && isOwnRoomKey(keyText, profileName)) {
 		throw usageError(
 			`The room key from ${source} is this profile's own secret key, not a room key, so it is not used or shown here. A room key must be a fresh key from "agx room keygen", never your identity key.`,
-			"Make a room key: agx room keygen\n  If this one is already stored: agx config set roomKey null, or agx room forget <roomId>\n  If it was ever shared with a room, replace your identity: agx identity new --profile <new-name>",
+			"Make a room key: agx room keygen\n  If it comes from AGX_ROOM_KEY: unset AGX_ROOM_KEY\n  If this one is already stored: agx config set roomKey null, or agx room forget <roomId>\n  If it was ever shared with a room, replace your identity: agx identity new --profile <new-name>",
 		);
 	}
 }

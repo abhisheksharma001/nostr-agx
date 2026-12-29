@@ -604,10 +604,14 @@ export async function roomRotateCommand(
 	// deployment-wide key (AGX_ROOM_KEY / the profile's roomKey) if the room
 	// has no entry of its own yet — the single-key deployment rotating into
 	// per-room keys.
+	const envRoomKey = process.env.AGX_ROOM_KEY?.trim() || undefined;
 	const oldKey = profile.roomKeys[channelId]
-		?? (process.env.AGX_ROOM_KEY?.trim() || undefined)
+		?? envRoomKey
 		?? profile.roomKey
 		?? undefined;
+	const oldKeySource = profile.roomKeys[channelId] != null
+		? "this room's roomKeys entry"
+		: envRoomKey !== undefined ? "AGX_ROOM_KEY" : "the profile's roomKey";
 	if (!oldKey) {
 		throw new AgxCliError(`No room key in the keyring for ${channelId}; nothing to rotate.`, {
 			exitCode: EXIT.config,
@@ -615,7 +619,7 @@ export async function roomRotateCommand(
 		});
 	}
 	// The outgoing key is stored again below, as a retired one.
-	refuseOwnRoomKey(oldKey, profileName, "this room's roomKeys entry, AGX_ROOM_KEY or the profile's roomKey");
+	refuseOwnRoomKey(oldKey, profileName, oldKeySource);
 	const newKey = options.keyStdin === true
 		? await readRoomKeyFromStdin(profileName, "room rotate")
 		: encodeRoomKey(generateRoomKey());
