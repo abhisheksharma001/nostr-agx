@@ -20,7 +20,7 @@ import { connectRoomRelay, resolveRoomRelayUrl, resolveRoomSocket } from "../lib
 import { emitStdoutJson, info, isJsonMode, json, kv, notice, say, table, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { effectiveProfile } from "../lib/config.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { refuseOwnSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { rememberSecret } from "../lib/secrets.js";
 import { readStdin } from "../lib/stdin.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
@@ -83,6 +83,7 @@ export async function roomCreateCommand(
 	const identity = loadIdentity(profileName);
 	const topic = options.topic ?? "general";
 	const name = options.name ?? `task:${taskId}:${topic}`;
+	for (const p of options.participant ?? []) refuseOwnSecretKey(p, profileName, "participant");
 	const participants = (options.participant ?? []).map((p) => toHexPubkey(p, "participant"));
 	const ttlSeconds = options.ttl === undefined ? undefined : Number.parseInt(options.ttl, 10);
 	if (ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds < 0)) {
@@ -146,6 +147,7 @@ export async function roomStaffCommand(
 ): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
 	const identity = loadIdentity(profileName);
+	for (const p of participants) refuseOwnSecretKey(p, profileName, "participant");
 	const hexes = participants.map((p) => toHexPubkey(p, "participant"));
 	const store = new RoomStore(profileDir(profileName));
 	const record = store.byChannel(channelId);
@@ -514,6 +516,7 @@ export async function roomShareCommand(
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
+	for (const r of recipients) refuseOwnSecretKey(r, profileName, "recipient");
 	const key = await resolveRoomKeyTextFor(profileName, channelId, options.keyStdin === true, "room share");
 	const store = new RoomStore(profileDir(profileName));
 	const record = store.byChannel(channelId);
@@ -589,6 +592,7 @@ export async function roomRotateCommand(
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
+	for (const r of recipientsArg) refuseOwnSecretKey(r, profileName, "recipient");
 	const store = new RoomStore(profileDir(profileName));
 	const record = store.byChannel(channelId);
 	if (!record) {
