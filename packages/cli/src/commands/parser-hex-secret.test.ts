@@ -13,17 +13,17 @@ import { type CliRun, agx, sandbox } from "../test/helpers.js";
 // A run of 56 or more hex digits counts as a key (a 63-digit paste, a 65-digit
 // one and a doubled key too); a 40-digit commit id or a 55-digit run does not.
 //
-// This pins only that narrow case. Whether agx should hide ANY long hex string
-// (a hex public key is legitimate in other errors) is an open question
-// (issue #57) was answered with "hide it" (NOS-1): every other parser error that
-// quotes such a run hides the typed words too.
+// Whether agx should hide ANY long hex string was asked in issue #57 and
+// answered "hide it" (NOS-1): a hex public key cannot be told from a hex secret
+// key, so every other parser error that quotes such a run hides the typed
+// words too.
 //
 // Assertions compare small summaries, never the printed text itself, so a
 // failing run cannot dump a key into a log.
 
 let box: ReturnType<typeof sandbox>;
 const SECRET = bytesToHex(generateSecretKey());
-/** A hex PUBLIC key: legitimate in parser errors, must stay visible. */
+/** A hex PUBLIC key: it cannot be told from a secret key, so parser errors hide it too. */
 const PEER = publicKeyFromSecret(generateSecretKey());
 const NSEC = nip19.nsecEncode(generateSecretKey());
 
@@ -234,7 +234,7 @@ describe("how long a hex run has to be to count as a key", () => {
 	});
 });
 
-describe("every other parser error is unchanged", () => {
+describe("every other parser error: hex runs hidden, everything else unchanged", () => {
 	it("hides a hex public key in 'too many arguments' (peer plus an unquoted message): it cannot be told from a secret key", async () => {
 		const run = await agx("send", PEER, "hello", "world");
 		expect(run.code).toBe(1);
