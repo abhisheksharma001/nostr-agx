@@ -1,10 +1,11 @@
 import { postStatus } from "@nostr-agx/buzz";
-import type { BuzzClient } from "@nostr-agx/buzz";
+import type { BuzzClient, PostStatusParams } from "@nostr-agx/buzz";
 import type { ActivityEvent, ActivitySink } from "./activity.js";
 import { AgxPublicError, AgxTaskDeclined, type AgxLogger, type Task } from "@nostr-agx/core";
 import { oneLineJson } from "./inbound-lines.js";
 import { toDisplayNpub } from "./peer.js";
 import { warn } from "./output.js";
+import { scrubOutput } from "./scrub.js";
 import type { RoomRecord, RoomStore, RoomTaskState } from "./store/room-store.js";
 
 /**
@@ -119,6 +120,22 @@ export function roomFailureReason(error: unknown, withhold = false): string {
 	return "handler failed";
 }
 
+/**
+ * The one way `agx serve` posts a line to a room: the reporter's lines and the answer of the
+ * `room.message` hook. Everyone in the room reads it, so a secret key in it is replaced
+ * first, by the same scrub as printed output, before `postStatus` seals and signs it.
+ * `status` and `to` are tags, sent in clear even in a sealed room, and a handler can choose
+ * both. A secret key given as `to` is not an address once replaced, so that line is not sent.
+ */
+export function postRoomLine(client: BuzzClient, params: PostStatusParams): ReturnType<typeof postStatus> {
+	return postStatus(client, {
+		...params,
+		text: scrubOutput(params.text),
+		status: params.status === undefined ? undefined : scrubOutput(params.status),
+		to: params.to === undefined ? undefined : scrubOutput(params.to),
+	});
+}
+
 export class RoomStatusReporter implements ActivitySink {
 	private record: RoomRecord | null;
 	private readonly events: RoomEvents;
@@ -203,7 +220,7 @@ export class RoomStatusReporter implements ActivitySink {
 		try {
 			// No `task` tag: see line() — the app's thread drops task-tagged
 			// kind-9s; the channel↔task correlation lives in the store.
-			const posted = await postStatus(this.options.client, {
+			const posted = await postRoomLine(this.options.client, {
 				h: this.record!.channelId,
 				text: this.named(text),
 				status: taskState,
@@ -285,7 +302,7 @@ export class RoomStatusReporter implements ActivitySink {
 private async line(text: string, status: string, to?: string): Promise<void> {
 	const channelId = this.record?.channelId ?? this.options.channelId;
 	try {
-		const posted = await postStatus(this.options.client, {
+		const posted = await postRoomLine(this.options.client, {
 			h: channelId,
 			text: this.named(text),
 			status,
