@@ -72,6 +72,7 @@
 		"@nostr-agx/tailscale": "workspace:*",
 		"@types/node": "^26.4.0",
 		"@types/ws": "^8.18.1",
+		"fast-check": "4.11.1",
 		"playwright": "^1.64.0",
 		"tsup": "^8.5.1",
 		"typescript": "^5.9.3",

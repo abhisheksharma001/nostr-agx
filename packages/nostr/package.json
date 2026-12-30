@@ -69,6 +69,7 @@
 	},
 	"devDependencies": {
 		"@types/ws": "^8.18.1",
+		"fast-check": "4.11.1",
 		"socks-proxy-agent": "^10.1.0",
 		"tsup": "^8.5.1",
 		"typescript": "^5.9.3",
