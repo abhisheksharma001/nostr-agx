@@ -79,6 +79,23 @@ describe("scrubOutput", () => {
 			expect(scrubOutput(JSON.stringify({ profile: own.secretKeyHex }))).toBe(`{"profile":"${REDACTED}"}`);
 		});
 
+		it("is replaced as hex and as npub1 in any letter case", () => {
+			const own = createIdentity();
+			saveIdentity("default", own);
+			loadIdentityFile("default");
+			const halfAndHalf = (form: string) => form.slice(0, form.length / 2).toLowerCase() + form.slice(form.length / 2).toUpperCase();
+			// Every other letter in capitals: unlike the halves, this never lands on all one case by chance of which characters are digits.
+			const alternating = (form: string) => {
+				let letters = 0;
+				return form.replace(/[a-z]/gi, (ch) => (letters++ % 2 === 0 ? ch.toLowerCase() : ch.toUpperCase()));
+			};
+			for (const form of [own.secretKeyHex, nip19.npubEncode(own.secretKeyHex)]) {
+				for (const mixed of [halfAndHalf(form), alternating(form)]) {
+					expect(scrubOutput(`own ${mixed} end`)).toBe(`own ${REDACTED} end`);
+				}
+			}
+		});
+
 		it("leaves every other 64-hex run alone: the profile's own public key, an event id, a signature", () => {
 			const own = createIdentity();
 			saveIdentity("default", own);
