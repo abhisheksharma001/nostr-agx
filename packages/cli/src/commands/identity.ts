@@ -20,7 +20,7 @@ import {
 } from "../lib/identity.js";
 import { emitStdoutJson, heading, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { HardLinksUnavailableError, identityPath, PrivateFileExistsError } from "../lib/paths.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { refuseSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
 import { readStdin } from "../lib/stdin.js";
 
@@ -235,10 +235,25 @@ export function identityDenyCommand(
 	options: IdentityOptions,
 ): void {
 	const profileName = resolveProfileName(options.profile);
-	const remove = new Set(peers.map((p) => toHexPubkey(p, "peer")));
-	updateProfile(profileName, (profile) => ({
-		allow: profile.allow.filter((hex) => !remove.has(hex)),
-	}));
+	// A secret key is refused here, before the config lock is taken, as everywhere a peer is read, so
+	// `deny` never removes one or prints it.
+	for (const peer of peers) {
+		refuseSecretKey(peer, "peer");
+	}
+	// The list is read and filtered as it is on disk when the config lock is held, not as it was read earlier.
+	updateProfile(profileName, (profile) => {
+		// An entry stored by an older agx for an npub of the wrong length is not a valid peer any more, so it
+		// is taken out by exact match on the text stored in config.json (`agx config path` shows where it is;
+		// `identity allow --list` names such an entry by its position and does not show it). Anything else
+		// must be a valid peer.
+		const remove = new Set(
+			peers.map((p) => {
+				const listed = p.trim().toLowerCase();
+				return profile.allow.includes(listed) ? listed : toHexPubkey(p, "peer");
+			}),
+		);
+		return { allow: profile.allow.filter((hex) => !remove.has(hex)) };
+	});
 	for (const peer of peers) {
 		ok(`Removed ${toDisplayNpub(peer)} from the allowlist.`);
 	}
@@ -257,8 +272,7 @@ export function identityAllowListCommand(options: IdentityOptions): void {
 	// An entry that is not a valid peer key may be a secret key pasted in by
 	// mistake, so it is named by its place in the list (counted from 1, as
 	// `agx doctor` counts) and its text is never printed. A peer key is 32 bytes
-	// (64 hex characters); `normalizePubkey` also accepts an npub that carries
-	// another number of bytes, so the length is checked here.
+	// (64 hex characters), which `normalizePubkey` requires; the length check is a second guard.
 	const allow: string[] = [];
 	const invalidPositions: number[] = [];
 	for (const [index, entry] of profile.allow.entries()) {

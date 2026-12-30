@@ -24,7 +24,7 @@ import {
 	oneLineJson,
 	renderInboundLines,
 } from "../lib/inbound-lines.js";
-import { heading, info, kv, say, shortNpub, warn } from "../lib/output.js";
+import { heading, info, kv, notice, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { postRoomLine, RoomStatusReporter, roomFailureReason, shouldReactToRoomMessage } from "../lib/room-reporter.js";
@@ -49,6 +49,11 @@ import {
 	unservedTaskNote,
 } from "../lib/serve-tasks.js";
 import { FileSeenStore, loadState, updateState } from "../lib/state.js";
+import {
+	describeTailscaleExit,
+	isNormalTailscaleStop,
+	type TailscaleExit,
+} from "../lib/tailscale/index.js";
 import { MessageStore } from "../lib/store/message-store.js";
 import { RoomStore } from "../lib/store/room-store.js";
 import {
@@ -351,10 +356,21 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	}
 	refreshAllowed();
 
+	// A launcher that ends on its own leaves serve with no way to reach its
+	// relays, so serve stops instead of idling: with an error, unless the
+	// launcher ended the way a Ctrl-C or a systemd stop ends it. The notice can
+	// arrive before the shutdown path below exists; `onLauncherExit` is set once
+	// it does.
+	let launcherExit: TailscaleExit | undefined;
+	let onLauncherExit: (() => void) | undefined;
 	const transport = await createTransport(profile, identity, logger, {
 		profileName,
 		tailscale: options.tailscale,
 		withoutTailscale: options.withoutTailscale,
+		onTailscaleExit: (exit) => {
+			launcherExit = exit;
+			onLauncherExit?.();
+		},
 	});
 	// Keeps what arrives, held senders' text included. Output below is unchanged.
 	const store = new MessageStore(profileDir(profileName), undefined, { claimSpool: true });
@@ -1189,8 +1205,20 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		});
 	}
 
-	async function shutdown(): Promise<void> {
+	// Set when the launcher's end started the stop. A Ctrl-C in a terminal reaches
+	// serve and the launcher together, so one signal is expected to follow.
+	let stoppingBecauseLauncherEnded = false;
+	let signalExpectedAfterLauncherEnd = false;
+
+	async function shutdown(exitCode: number = EXIT.ok): Promise<void> {
 		if (draining) {
+			if (stoppingBecauseLauncherEnded && !signalExpectedAfterLauncherEnd) {
+				// That signal is the same Ctrl-C that ended the launcher: the stop is
+				// already under way, and it is not a request to quit without finishing it.
+				// A second signal still ends the process at once.
+				signalExpectedAfterLauncherEnd = true;
+				return;
+			}
 			process.exit(EXIT.interrupted);
 		}
 		draining = true;
@@ -1202,7 +1230,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			persist();
 			releaseLock();
 			cleanupEphemeralProfile();
-			process.exit(EXIT.interrupted);
+			process.exit(exitCode === EXIT.ok ? EXIT.interrupted : exitCode);
 		}, 10_000);
 		timer.unref();
 		await client.stop().catch(() => undefined);
@@ -1230,7 +1258,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			`received ${stats.received} · replied ${stats.replied} · tasks ${stats.tasks} · denied ${stats.denied} · cursor ${state.cursor}`,
 		);
 		cleanupEphemeralProfile();
-		process.exit(EXIT.ok);
+		process.exit(exitCode);
 	}
 
 	/** An ephemeral spawned agent deletes its own profile on the way out — its
@@ -1278,6 +1306,24 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 
 	process.on("SIGINT", () => void shutdown());
 	process.on("SIGTERM", () => void shutdown());
+	onLauncherExit = () => {
+		if (!launcherExit || draining) {
+			return;
+		}
+		stoppingBecauseLauncherEnded = true;
+		// A Ctrl-C or a systemd stop that reaches the launcher first is a normal stop.
+		if (isNormalTailscaleStop(launcherExit)) {
+			void shutdown();
+			return;
+		}
+		notice(
+			`The Tailscale launcher stopped on its own (${describeTailscaleExit(launcherExit)}), so agx serve can no longer reach its relays. Stopping; start it again to reconnect.`,
+		);
+		void shutdown(EXIT.network);
+	};
+	if (launcherExit) {
+		onLauncherExit();
+	}
 
 	while (running) {
 		try {
