@@ -4,7 +4,7 @@ Read this when assessing evidence or planning a live validation. For instruction
 
 ## Versions and release guidance
 
-The local communication sample and Hermes kit deliberately retain published CLI **0.3.0** in their package manifests and lockfiles. Their historical live results are evidence for that baseline, not for a newer CLI. The optional Claude/Codex global-install instructions and n8n walkthrough instead use published **0.4.0**. Compatible existing global installations can be reused; they do not replace the examples' local dependencies.
+The local communication sample and Hermes kit deliberately retain published CLI **0.3.0** in their package manifests and lockfiles. Their historical live results are evidence for that baseline, not for a newer CLI. The n8n walkthrough instead uses published **0.8.0** for both the node package and the CLI; the optional Claude/Codex adapters name their own global-install version. Compatible existing global installations can be reused; they do not replace the examples' local dependencies.
 
 An npm registry check on October 21, 2026 found CLI releases through 0.4.0 and n8n package 0.4.0. CLI versions 0.3.1 and 0.3.2 were not published; their appearance in earlier source snapshots did not make them installable releases. Package versions on the repository's default branch are not proof of npm publication.
 
@@ -35,6 +35,21 @@ The inactive workflow originated from [PR #7](https://github.com/ellavox-ai/nost
 
 On October 21, 2026, this exact workflow successfully imported through the real n8n 2.43.7 CLI in a disposable container with the published AGX 0.4.0 node files present. The container had networking disabled and only fresh temporary data mounted. Its database confirmed the imported workflow was inactive and retained both expected node types. No credentials were configured, listener activated or task exchanged. This verifies CLI import and stored configuration, not editor interaction, node execution, credential provisioning, admission, restart/replay or end-to-end behavior. The container exited and was removed.
 
+On December 5, 2026 (UTC) a real task exchange completed on disposable self-hosted n8n in Docker (official `docker.n8n.io/n8nio/n8n` images, Docker Desktop 4.98.0 on macOS arm64). The CLI ran on Node.js 22.22.2. The run used throwaway identities, a loopback `agx relay` from the same CLI version and AGX spec draft 0.2.0. A headless browser drove the n8n screens; no person did. Node package and CLI versions were matched in each row.
+
+| n8n | AGX node and CLI | How the node was installed | Result |
+| --- | --- | --- | --- |
+| 3.4.4 | 0.4.0 | Terminal command; separately, on screen with unverified packages enabled | Exchange completed both times |
+| 3.4.4 | 0.8.0 | On screen, and separately by terminal command, both with unverified packages enabled | Exchange completed both times |
+| 2.50.7 | 0.4.0 | On screen, default settings | Exchange completed |
+| 2.50.7 | 0.8.0 | On screen, default settings | Exchange completed |
+
+Each row returned the expected lookup result from a test run and from a published workflow, and a requester that was not allowed got no result and caused no execution. One 0.4.0 requester also completed against the 0.8.0 node. On 2.50.7 the walkthrough's terminal command also installed 0.8.0 and n8n listed the AGX nodes; no exchange was run that way. Restart and unpublish checks passed on 3.4.4 (0.4.0 and 0.8.0) and 2.50.7 (0.8.0): restarting did not rerun earlier published requests, a new request succeeded, and an unpublished workflow did not run. The final 3.4.4 pass with 0.8.0 used the walkthrough's commands with placeholders replaced, and checked missing, non-string, overlong and unknown order IDs. There, a request that had timed out while the receiver was stopped did run when the workflow was published shortly afterwards.
+
+The earlier walkthrough did not work as written: n8n 3.4.4 offered no on-screen install by default, the install dialog had no version field, a plain `npm install` of 0.4.0 failed in both official images, no command started a relay or pointed the requester at it, and the test button inside the trigger node returned the incoming task instead of the lookup result. The workflow JSON was not changed.
+
+Not covered: n8n Cloud, queue mode, Linux Docker Engine, n8n installed without Docker, public relays, the global `npm install -g` step (the same versions were installed into a temporary folder), the Claude and ChatGPT/Codex adapter send controls, and a crash during an execution.
+
 ## Checks still requiring live environments
 
 - Fresh-session Hermes onboarding from complete source without the previous kit/dependencies.
@@ -42,6 +57,7 @@ On October 21, 2026, this exact workflow successfully imported through the real 
 - A real Hermes run after the child-environment filtering change.
 - Gemini CLI, xAI Grok Bot and Meta Muse guided onboarding; native discovery/registration is a separate result.
 - Installed Claude/Codex marketplace integration and host-specific installation/send controls.
-- Ordinary ChatGPT requesting and real n8n credential provisioning, node execution and task exchange; CLI import alone passed as described above.
+- Ordinary ChatGPT requesting.
+- n8n beyond the disposable self-hosted Docker runs above, including n8n Cloud, queue mode and Linux Docker Engine.
 
 Keep these limits visible when describing support. Local tests, a published package, or a historical successful exchange do not substitute for the missing live checks.
