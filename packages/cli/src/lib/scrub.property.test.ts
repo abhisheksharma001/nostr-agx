@@ -1,9 +1,9 @@
-import { bytesToHex, hexToBytes } from "@nostr-agx/nostr";
+import { bytesToHex, hexToBytes, publicKeyFromSecret } from "@nostr-agx/nostr";
 import * as fc from "fast-check";
 import { nip19 } from "nostr-tools";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sandbox } from "../test/helpers.js";
-import { createIdentity, loadIdentityFile, saveIdentity } from "./identity.js";
+import { createIdentity, identityFromSecret, loadIdentityFile, saveIdentity } from "./identity.js";
 import { scrubbedJson, scrubOutput } from "./scrub.js";
 
 // Properties of the last net before output, checked on generated input. The examples in scrub.test.ts pin the
@@ -116,6 +116,21 @@ function leakedPart(shown: string, secret: string): string | null {
 	return null;
 }
 
+/** 32 random bytes that can be a secret key: not all zeros, and below the curve order. */
+const usableSecret = bytes(32).filter((secret) => {
+	try {
+		publicKeyFromSecret(secret);
+		return true;
+	} catch {
+		return false;
+	}
+});
+
+/** Which characters of a form are written in capitals. 64 covers the longest, the hex. */
+const caseMask = fc.array(fc.boolean(), { minLength: 64, maxLength: 64 });
+
+const cased = (form: string, mask: boolean[]): string => [...form].map((ch, i) => (mask[i] ? ch.toUpperCase() : ch)).join("");
+
 /** `doc` with `text` somewhere inside it, as a value or as a name. `path` picks the way down. */
 function plant(doc: unknown, path: number[], text: string, asName: boolean): unknown {
 	const [step, ...rest] = path;
@@ -136,6 +151,22 @@ describe("scrubOutput, for any input", () => {
 		await fc.assert(
 			fc.asyncProperty(textWithKey, async ({ text, secret }) => {
 				expect(leakedPart(scrubOutput(text), secret)).toBeNull();
+			}),
+		);
+	});
+
+	it("leaves no part of the profile's own key, as hex or npub1, in any mix of cases", async () => {
+		await fc.assert(
+			fc.asyncProperty(usableSecret, caseMask, caseMask, noise, noise, async (secret, hexMask, npubMask, before, after) => {
+				const key = identityFromSecret(secret, "imported");
+				saveIdentity("cased", key, { replace: true });
+				loadIdentityFile("cased");
+				for (const [form, mask] of [
+					[key.secretKeyHex, hexMask],
+					[nip19.npubEncode(key.secretKeyHex), npubMask],
+				] as const) {
+					expect(leakedPart(scrubOutput(before + cased(form, mask) + after), secretPart(form))).toBeNull();
+				}
 			}),
 		);
 	});
