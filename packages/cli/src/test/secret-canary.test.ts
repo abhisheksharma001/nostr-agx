@@ -2268,7 +2268,6 @@ const KNOWN_LEAKS: readonly KnownLeak[] = [
 	{ command: "room receive", slot: "<unknown option>", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.parserEscaped },
 	// B-149: the own key piped as a room key is stored, and `room rotate` and `room share` also send it, encrypted, to every
 	// member named. The canary sees only the stored copy: it cannot read an encrypted payload.
-	{ command: "room rotate", slot: "--key-stdin (stdin)", forms: OWN, channels: ["file-content"], reason: WHY.ownHex },
 	{ command: "room rotate", slot: "--profile", forms: ELSEWHERE, channels: ["json-stderr", "stderr"], reason: WHY.profileName },
 	{ command: "room rotate", slot: "<channelId>", forms: SHAPED, channels: ["json-stderr", "stderr"], reason: WHY.unchecked },
 	{ command: "room rotate", slot: "<channelId>", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
