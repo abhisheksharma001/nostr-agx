@@ -115,7 +115,7 @@ export function toNsec(secretKey: Uint8Array): string {
 
 /**
  * Make `redactSecrets` know the profile's own secret key in every form agx can print it
- * in, in lower and upper case: as the hex it is stored in, as the `nsec1…` that
+ * in, in any letter case: as the hex it is stored in, as the `nsec1…` that
  * `agx identity export` gives, and as the `npub1…` the same 32 bytes make when they are
  * typed where a peer belongs (`agx request <hex>` prints that back in an error). Without
  * this, only a key that agx sent somewhere was ever removed from an error message. It
@@ -125,8 +125,7 @@ function rememberOwnKey(secretKeyHex: string): void {
 	const bytes = hexToBytes(secretKeyHex);
 	const hex = bytesToHex(bytes);
 	for (const form of [secretKeyHex, hex, toNsec(bytes), toNpub(hex)]) {
-		rememberSecret(form.toLowerCase());
-		rememberSecret(form.toUpperCase());
+		rememberSecret(form, { anyCase: true });
 	}
 }
 

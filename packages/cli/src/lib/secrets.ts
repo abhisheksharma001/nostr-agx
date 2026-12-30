@@ -53,10 +53,17 @@ const MIN_REDACTED_LENGTH = 8;
 
 const remembered = new Set<string>();
 
-/** Remember a secret so {@link redactSecrets} removes it from printed text. */
-export function rememberSecret(value: string | null | undefined): void {
+/** Remembered values that are matched in any letter case: see {@link rememberSecret}. */
+const rememberedInAnyCase = new Set<string>();
+
+/**
+ * Remember a secret so {@link redactSecrets} removes it from printed text. `anyCase`
+ * is for a value that means the same in any letter case (hex, bech32). An API key
+ * does not, so without it only the exact value is removed.
+ */
+export function rememberSecret(value: string | null | undefined, options?: { anyCase?: boolean }): void {
 	if (typeof value === "string" && value.length >= MIN_REDACTED_LENGTH) {
-		remembered.add(value);
+		(options?.anyCase ? rememberedInAnyCase : remembered).add(value);
 	}
 }
 
@@ -75,6 +82,11 @@ function forms(secret: string): string[] {
 /** `text` with every remembered secret replaced by `[redacted]`. */
 export function redactSecrets(text: string): string {
 	let out = text;
+	// First, so that no other remembered value can cut one of these in two before it is matched.
+	for (const secret of rememberedInAnyCase) {
+		const literal = secret.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+		out = out.replace(new RegExp(literal, "gi"), "[redacted]");
+	}
 	for (const secret of remembered) {
 		for (const form of forms(secret)) {
 			if (form && out.includes(form)) {
