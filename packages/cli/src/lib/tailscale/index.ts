@@ -10,6 +10,7 @@ import { asCliError, type TailscaleOAuthOptions } from "./auth.js";
 import { loadTailscaleSecret } from "./credentials.js";
 import {
 	loadTailscaleSdk,
+	type TailscaleExit,
 	type TailscaleRelayConfig,
 	type TailscaleStarter,
 } from "./sdk.js";
@@ -22,7 +23,7 @@ export {
 	type ResolvedAuthKey,
 	type TailscaleOAuthOptions,
 } from "./auth.js";
-export { setTailscaleSdkLoaderForTests } from "./sdk.js";
+export { setTailscaleSdkLoaderForTests, type TailscaleExit } from "./sdk.js";
 export {
 	forgetTailscaleSecret,
 	loadTailscaleSecret,
@@ -46,6 +47,21 @@ export function displayTailscaleProxyUrl(url: string): string {
 	}
 }
 
+/** The launcher's end, in words: "exit code 7" or "signal SIGKILL". */
+export function describeTailscaleExit(exit: TailscaleExit): string {
+	return exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code}`;
+}
+
+/**
+ * Whether the launcher ended the way a stop request ends it, not by crashing.
+ * It catches SIGINT and SIGTERM and exits 0, so a Ctrl-C or a systemd stop
+ * that reaches it first ends it with 0; a signal that lands before it catches
+ * them ends it with that signal.
+ */
+export function isNormalTailscaleStop(exit: TailscaleExit): boolean {
+	return exit.code === 0 || exit.signal === "SIGINT" || exit.signal === "SIGTERM";
+}
+
 /** Whether a command should use the profile's Tailscale integration. */
 export function tailscaleRequested(
 	profile: Profile,
@@ -62,6 +78,8 @@ export interface TailscaleUseOptions {
 	withoutTailscale?: boolean;
 	/** One-off key from a command flag; never persisted. */
 	authKey?: string | null;
+	/** Called if the launcher ends on its own (not through `stop()`). */
+	onTailscaleExit?: (exit: TailscaleExit) => void;
 }
 
 let testStarter: TailscaleStarter | undefined;
@@ -105,6 +123,30 @@ function createRunStateDir(): string {
 
 function removeRunStateDir(dir: string): void {
 	rmSync(dir, { recursive: true, force: true });
+}
+
+/**
+ * Make sure a run's state dir does not outlive the process. The caller removes
+ * it with the returned function once the node is stopped; if that never
+ * happens, it is removed (synchronously, best effort) when the process ends.
+ * "exit" runs for process.exit(), including serve's second Ctrl-C, for an
+ * uncaught exception and for an unhandled rejection. A signal with no handler,
+ * SIGKILL, running out of memory and process.abort() end a process without it.
+ */
+function removeRunStateDirAtExit(dir: string): () => void {
+	const atExit = (): void => {
+		try {
+			removeRunStateDir(dir);
+		} catch {
+			// Nothing more can be done while the process is ending.
+		}
+	};
+	process.on("exit", atExit);
+	return () => {
+		removeRunStateDir(dir);
+		// A removal that failed above stays registered, so the exit tries once more.
+		process.off("exit", atExit);
+	};
 }
 
 function envValue(name: string): string | null {
@@ -248,13 +290,19 @@ export async function startTailscaleForProfile(
 	// An explicit state dir is the operator asking to reuse a node. Otherwise
 	// give this run its own and delete it when the node is stopped.
 	const runStateDir = config.stateDir ? undefined : createRunStateDir();
+	const removeRunDir = runStateDir ? removeRunStateDirAtExit(runStateDir) : undefined;
 	if (runStateDir) {
 		config.stateDir = runStateDir;
 	}
 	try {
 		const { startTailscaleRelayProxy } = await loadTailscaleSdk();
 		const proxy = await startTailscaleRelayProxy(config);
-		if (!runStateDir) {
+		if (options.onTailscaleExit) {
+			// A released SDK older than onExit (0.10.0 and before) returns a
+			// handle without it: run as before, with no exit watch.
+			proxy.onExit?.(options.onTailscaleExit);
+		}
+		if (!removeRunDir) {
 			return proxy;
 		}
 		let stopping: Promise<void> | undefined;
@@ -265,16 +313,14 @@ export async function startTailscaleForProfile(
 					try {
 						await proxy.stop();
 					} finally {
-						removeRunStateDir(runStateDir);
+						removeRunDir();
 					}
 				})();
 				return stopping;
 			},
 		};
 	} catch (error) {
-		if (runStateDir) {
-			removeRunStateDir(runStateDir);
-		}
+		removeRunDir?.();
 		throw asCliError(error);
 	}
 }
